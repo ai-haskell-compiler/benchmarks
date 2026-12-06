@@ -648,6 +648,9 @@ JuicyPixels depends on `zlib` although JPEG does not use it. Both freeze
 files and both `aihc.lock` files build it from its bundled C sources
 (`+bundled-c-zlib`, `zlib-clib`) on every platform, as Wasm must anyway,
 rather than linking a system `libz` that the runner's environment may lack.
+An AIHC commit that cannot read a lock solves the plan again, and that plan
+links the system `libz`. The runner thus gives the Nix `zlib` headers and
+library too: without them, `rasterific-scene` failed to compile on Linux.
 The locks use format 1 (JSON), which every AIHC commit in the benchmark
 window reads; commits from 2026-11-23 write format 2.
 

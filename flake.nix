@@ -66,9 +66,13 @@
       microhsCorpus = import ./corpus/microhs/corpus.nix {inherit pkgs;};
       # The C libraries that benchmark packages bind to, for both compilers:
       # ncurses for terminfo, which haskeline uses by default (MicroHs).
+      # zlib for the zlib package when AIHC solves a plan again (a stale
+      # aihc.lock): that plan links the system libz, not zlib-clib. The Nix
+      # clang does not read /usr/include, so without it hsc2hs stopped on
+      # 'zlib.h' file not found, on Linux only (macOS has it in the SDK).
       # Clang reads CPATH and LIBRARY_PATH, and GHC passes them to its C
       # compiler and linker. pkg-config reads PKG_CONFIG_PATH.
-      cLibraries = [pkgs.ncurses];
+      cLibraries = [pkgs.ncurses pkgs.zlib];
       runtimeInputs = [pkgs.python3 pkgs.git pkgs.wrangler pkgs.wasmtime pkgs.wasm-tools pkgs.wit-bindgen pkgs.clang llvm.lld llvm.bintools llvm.bintools-unwrapped pkgs.binaryen pkgs.cabal-install];
       runner = pkgs.writeShellApplication {
         name = "aihc-bench";
