@@ -157,6 +157,35 @@ class CompareTests(unittest.TestCase):
             self.assertIsInstance(seen["timeout"], float)
             self.assertEqual(seen["timeout"], 5.0)
 
+    def test_prepare_side_gives_the_commit_wasm_sysroot_to_the_store_and_restores_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "fib.hs").write_text("main = putStrLn \"ok\"\n")
+            selected = select_configuration(CONFIG, benchmarks=["fib"], profile="O2")
+            side = Side("new", "a" * 40, root / "wt-a", False)
+            seen = {}
+
+            def fake_prepare(config, platform_id, worktree, root_, store, timeout_seconds, compiler):
+                seen["sysroot"] = os.environ.get("AIHC_WASM_SYSROOT")
+                return {}
+
+            def fake_compile(cells, root_, timeout):
+                seen["compile_sysroot"] = os.environ.get("AIHC_WASM_SYSROOT")
+                return [(cell, {"status": "compiled", "artifact_bytes": 1}) for cell in cells]
+
+            with (
+                patch.dict(os.environ, {"AIHC_BENCH_TOOLCHAINS": "/toolchains", "AIHC_WASM_SYSROOT": "/flake-sysroot"}),
+                patch("aihc_bench.compare.wasm_environment_for_commit", return_value={"AIHC_WASM_SYSROOT": "/wasip3-sysroot"}) as wasm,
+                patch("aihc_bench.compare.build_compiler", return_value=Compiler(Path("/store/aihc/bin/aihc"), Path("/store/aihc"))),
+                patch("aihc_bench.compare._prepare_aihc_store", side_effect=fake_prepare),
+                patch("aihc_bench.compare.compile_cells", side_effect=fake_compile),
+            ):
+                prepare_side(side, selected, "test-platform", root, root, lambda _: None)
+                after = os.environ.get("AIHC_WASM_SYSROOT")
+            self.assertEqual(wasm.call_args.args[:2], (root, "a" * 40))
+            self.assertEqual(seen, {"sysroot": "/wasip3-sysroot", "compile_sysroot": "/wasip3-sysroot"})
+            self.assertEqual(after, "/flake-sysroot")
+
     def test_run_compare_cleans_up_and_records_locally(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
