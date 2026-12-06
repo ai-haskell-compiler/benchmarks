@@ -11,6 +11,7 @@ confidence interval on that ratio. Results are stored locally in
 from __future__ import annotations
 
 import json
+import os
 import random
 import statistics
 import subprocess
@@ -25,6 +26,7 @@ from .process import ProcessMeasurement, run_measured
 from .runner import Cell, build_cells, compile_cells, compiler_root, _prepare_aihc_store
 from .toolchain import CompilerDoesNotBuild, build_compiler
 from .schema import new_run_id, utc_now
+from .wasm_sysroot import wasm_environment_for_commit
 
 BOOTSTRAP_ITERATIONS = 1000
 CONFIDENCE = 0.95
@@ -107,6 +109,33 @@ def prepare_side(
     timeout = float(config["setup_timeout_seconds"])
     if side.owned and side.sha:
         create_worktree(aihc_repository, side.worktree, side.sha)
+    # The Wasm backend's sysroot and linker depend on the commit, as in
+    # runner.run_commit. Without them, the store preparation and the compiles
+    # of this side use the flake's preview-1 sysroot, and every Wasm cell fails.
+    # The worktree holds the history of a side without a sha.
+    wasm_environment = wasm_environment_for_commit(
+        aihc_repository if side.sha else side.worktree, side.sha or "HEAD", root, timeout
+    )
+    previous_environment = {name: os.environ.get(name) for name in wasm_environment}
+    os.environ.update(wasm_environment)
+    try:
+        return _build_and_compile(side, config, platform_id, root, timeout, log)
+    finally:
+        for name, value in previous_environment.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def _build_and_compile(
+    side: Side,
+    config: Dict[str, Any],
+    platform_id: str,
+    root: Path,
+    timeout: float,
+    log: Callable[[str], None],
+) -> List[Tuple[Cell, Dict[str, Any]]]:
     log(f"[{side.label}] building the compiler")
     try:
         compiler = build_compiler(side.worktree, platform_id, compiler_root(root, f"compare-{_side_key(side)}"), timeout)
