@@ -725,6 +725,23 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(outcome["status"], "compile_failed")
             self.assertIn("did not write", outcome["stderr"])
 
+    def test_a_benchmark_compile_timeout_overrides_the_default(self):
+        self.config["benchmarks"][0]["compile_timeout_seconds"] = 1800
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cells = [cell for cell in self.build(root) if cell.configuration["id"] == "ghc-native-O2"]
+            timeouts = []
+
+            def time_out(command, cwd, timeout, environment=None):
+                timeouts.append(timeout)
+                raise subprocess.TimeoutExpired(command, timeout)
+
+            with patch("aihc_bench.runner.run_command", side_effect=time_out):
+                (_, outcome), = compile_cells(cells, root, 30)
+            self.assertEqual(timeouts, [1800.0])
+            self.assertEqual(outcome["status"], "compile_timed_out")
+            self.assertIn("1800 seconds", outcome["stderr"])
+
     def test_strip_failure_fails_the_compile(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

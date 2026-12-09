@@ -286,6 +286,19 @@ class ConfigTests(unittest.TestCase):
             config_path.write_text(json.dumps(document), encoding="utf-8")
             self.assertEqual(load_config(config_path)["benchmarks"][0]["process_timeout_seconds"], 120)
 
+    def test_compile_timeout_override_is_validated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_path = write_config(root, BASE)
+            document = json.loads(config_path.read_text(encoding="utf-8"))
+            document["benchmarks"][0]["compile_timeout_seconds"] = -1
+            config_path.write_text(json.dumps(document), encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(config_path)
+            document["benchmarks"][0]["compile_timeout_seconds"] = 1800
+            config_path.write_text(json.dumps(document), encoding="utf-8")
+            self.assertEqual(load_config(config_path)["benchmarks"][0]["compile_timeout_seconds"], 1800)
+
     def test_profile_argument_is_validated(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

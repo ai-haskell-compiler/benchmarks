@@ -71,6 +71,9 @@ def load_config(path: Path) -> Dict[str, Any]:
         timeout = benchmark.get("process_timeout_seconds")
         if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0):
             raise ConfigError(f"benchmark {benchmark['id']}: process_timeout_seconds must be a positive number")
+        compile_timeout = benchmark.get("compile_timeout_seconds")
+        if compile_timeout is not None and (isinstance(compile_timeout, bool) or not isinstance(compile_timeout, (int, float)) or compile_timeout <= 0):
+            raise ConfigError(f"benchmark {benchmark['id']}: compile_timeout_seconds must be a positive number")
         profile_argument = benchmark.get("profile_argument", False)
         if not isinstance(profile_argument, bool):
             raise ConfigError(f"benchmark {benchmark['id']}: profile_argument must be a boolean")
