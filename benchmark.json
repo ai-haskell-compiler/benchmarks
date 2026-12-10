@@ -186,7 +186,8 @@
         }
       ],
       "expected_stdout": "ok\n",
-      "process_timeout_seconds": 120
+      "process_timeout_seconds": 120,
+      "compile_timeout_seconds": 1800
     }
   ],
   "configurations": [

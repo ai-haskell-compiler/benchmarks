@@ -310,7 +310,13 @@ executable of the MicroHs Hackage package. Four keys make this possible:
 
 A benchmark may also carry its own `process_timeout_seconds`, overriding the
 suite-wide one for a sweep that legitimately runs for seconds; being part of
-the benchmark definition, it too affects only that benchmark's identity. The
+the benchmark definition, it too affects only that benchmark's identity.
+Likewise, a benchmark may carry its own `compile_timeout_seconds`, overriding
+`measurement.compile_timeout_seconds` for its compiles only. `aihc-tc-bench`
+sets 1800: it links all of `aihc-resolve` and `aihc-tc` into one program,
+and at `-O2` with LLVM both AIHC and GHC took more than 600 seconds for it.
+Each such compile holds up its commit for as long as it runs, so keep the
+override for benchmarks that need it. The
 same holds for `unsupported_backends`, the backends a benchmark's program
 cannot run on: its cells for those backends are recorded unavailable with
 the reason `unsupported_backend` and never compiled, while every other

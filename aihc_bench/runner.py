@@ -903,7 +903,7 @@ def _with_profile(run_command: List[str], configuration: Dict[str, Any]) -> List
 AIHC_RTS_OPTIONS = ["+RTS", "-N", "-RTS"]
 
 
-def compile_cells(cells: Iterable[Cell], root: Path, timeout_seconds: float) -> List[Tuple[Cell, Dict[str, Any]]]:
+def compile_cells(cells: Iterable[Cell], root: Path, default_timeout_seconds: float) -> List[Tuple[Cell, Dict[str, Any]]]:
     """Compile every cell, one at a time.
 
     Compile time is a published metric, so compilation is as timing-sensitive
@@ -923,6 +923,9 @@ def compile_cells(cells: Iterable[Cell], root: Path, timeout_seconds: float) -> 
             outcomes.append((cell, {"status": "unavailable", "reason": cell.unavailable_reason}))
 
     def compile_one(cell: Cell) -> Tuple[Cell, Dict[str, Any]]:
+        # A benchmark can carry its own compile limit, as it can carry its
+        # own process limit; see docs/architecture.md.
+        timeout_seconds = float(cell.benchmark.get("compile_timeout_seconds", default_timeout_seconds))
         # Compile time is a published metric, so every cell is compiled from
         # scratch: a reused artifact has no compile time at all, and a warm
         # cabal ``dist`` or aihc build directory would time an incremental
