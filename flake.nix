@@ -73,7 +73,14 @@
       # Clang reads CPATH and LIBRARY_PATH, and GHC passes them to its C
       # compiler and linker. pkg-config reads PKG_CONFIG_PATH.
       cLibraries = [pkgs.ncurses pkgs.zlib];
-      runtimeInputs = [pkgs.python3 pkgs.git pkgs.wrangler pkgs.wasmtime pkgs.wasm-tools pkgs.wit-bindgen pkgs.clang llvm.lld llvm.bintools llvm.bintools-unwrapped pkgs.binaryen pkgs.cabal-install];
+      # The Clang that AIHC compiles and links with, and the LLD and LLVM
+      # binutils from the same LLVM release. An LTO link reads bitcode with
+      # the LLVM of LLD, and an LLVM cannot read the bitcode of a newer LLVM.
+      # With Clang 21 and LLD 19, each AIHC -O2 and -Os build of the llvm
+      # backend failed with "Unknown attribute kind". The GHC toolchains and
+      # the Wasm Clang keep LLVM 19 above.
+      native = pkgs.llvmPackages;
+      runtimeInputs = [pkgs.python3 pkgs.git pkgs.wrangler pkgs.wasmtime pkgs.wasm-tools pkgs.wit-bindgen native.clang native.lld native.bintools native.bintools-unwrapped pkgs.binaryen pkgs.cabal-install];
       runner = pkgs.writeShellApplication {
         name = "aihc-bench";
         inherit runtimeInputs;
