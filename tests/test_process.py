@@ -8,7 +8,7 @@ from pathlib import Path
 
 from aihc_bench import counters
 from aihc_bench.counters import CounterSession
-from aihc_bench.process import run_command, run_measured, utf8_locale
+from aihc_bench.process import remove_stale_cabal_semaphores, run_command, run_measured, utf8_locale
 
 
 @unittest.skipUnless(hasattr(__import__("os"), "wait4"), "wait4 is required")
@@ -183,3 +183,17 @@ class OpenFilesLimitTests(unittest.TestCase):
             self.assertEqual(resource.getrlimit(resource.RLIMIT_NOFILE)[0], expected)
         finally:
             resource.setrlimit(resource.RLIMIT_NOFILE, original)
+
+
+class StaleSemaphoreTests(unittest.TestCase):
+    def test_removes_only_cabal_semaphores(self):
+        with tempfile.TemporaryDirectory() as directory:
+            shm = Path(directory)
+            (shm / "sem.cabal_semaphore_F").write_text("")
+            (shm / "sem.cabal_semaphore_a").write_text("")
+            (shm / "sem.other").write_text("")
+            self.assertEqual(remove_stale_cabal_semaphores(shm), 2)
+            self.assertEqual([path.name for path in shm.iterdir()], ["sem.other"])
+
+    def test_missing_directory_removes_nothing(self):
+        self.assertEqual(remove_stale_cabal_semaphores(Path("/nonexistent-shm")), 0)
