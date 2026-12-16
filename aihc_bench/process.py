@@ -255,6 +255,38 @@ def run_command(
     return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
 
 
+def remove_stale_cabal_semaphores(shared_memory: Path = Path("/dev/shm")) -> int:
+    """Delete the jobserver semaphores that killed cabal builds left behind.
+
+    Cabal names its ``-jsem`` semaphore ``cabal_semaphore_<one character>`` and
+    fails with ``semOpen: already exists`` when the name is taken. A build
+    killed on a timeout (SIGKILL to its process group) never unlinks it, so
+    they pile up in ``/dev/shm`` until every GHC compile on the machine fails,
+    which surfaced as a baseline guard error and no uploads. Nothing is
+    removed while any cabal process is alive, because it could own one.
+    Returns the number removed; a machine without ``/dev/shm`` removes none.
+    """
+    if not shared_memory.is_dir():
+        return 0
+    stale = sorted(shared_memory.glob("sem.cabal_semaphore_*"))
+    if not stale:
+        return 0
+    try:
+        running = subprocess.run(["pgrep", "-x", "cabal"], capture_output=True, check=False).returncode == 0
+    except OSError:
+        return 0
+    if running:
+        return 0
+    removed = 0
+    for path in stale:
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def _kill_process_group(process: subprocess.Popen) -> None:
     try:
         os.killpg(process.pid, signal.SIGKILL)

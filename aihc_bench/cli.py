@@ -18,7 +18,7 @@ from .database import Database
 from .git_history import DEFAULT_REMOTE, GitError, clone, clone_directory, commits, fetch, is_remote
 from .machine import load_machine
 from .planner import build_plan, merge_terminal_attempts
-from .process import raise_open_files_limit, run_command, utf8_locale
+from .process import raise_open_files_limit, remove_stale_cabal_semaphores, run_command, utf8_locale
 from .cabal_index import index_state_reached, newest_freeze_index_state, package_list, refresh_package_list
 from .runner import hackage_index_cache, run_commit, warm_hackage_index
 from .schedule import Schedule, Window
@@ -132,6 +132,9 @@ def _dispatch(
         # Before the history is touched: a second run on the machine would
         # measure the first one's load. See watch.run_lock.
         with run_lock(database.path.parent / "run.lock"):
+            removed = remove_stale_cabal_semaphores()
+            if removed:
+                print(f"removed {removed} stale cabal semaphores from /dev/shm")
             _run(arguments, root, config, platform_id, experiments, suite, database, machine)
         return
 
