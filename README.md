@@ -517,6 +517,48 @@ To move to another release, change `version` and the tarball hash in
 `corpus/microhs/corpus.nix`, and write the freeze file and the expected
 output hash again.
 
+## SHA digests
+
+`sha-digest-v2` runs four hash chains over a fixed 4 KiB block:
+SHA-256 and SHA-512 of the block followed by the previous digest, and
+HMAC-SHA-256 and HMAC-SHA-512 of the block keyed with the previous MAC.
+Every round depends on the one before, so none can be shared or skipped.
+It uses the `Pure` modules of
+[`ppad-sha256-0.3.7`](https://hackage.haskell.org/package/ppad-sha256-0.3.7)
+and [`ppad-sha512-0.2.6`](https://hackage.haskell.org/package/ppad-sha512-0.2.6),
+unboxed `Word32#` and `Word64#` code over strict `ByteString`. Their default
+modules hand blocks to C routines that use the CPU's SHA instructions, which
+would measure the C compiler rather than AIHC. `sha-digest-v1` used
+[`SHA-1.6.4.4`](https://hackage.haskell.org/package/SHA-1.6.4.4), which is
+pure Haskell too but far slower; `cryptohash-sha256` hashes in C and is not
+an option for the same reason.
+
+The program prints `ok` only when the four final digests match the ones
+[`scripts/sha-digest-fixtures.py`](scripts/sha-digest-fixtures.py) computes
+with Python's `hashlib` and `hmac`, so a miscompiled library fails the run.
+On 2026-12-17 the round counts were calibrated to about half a second of
+CPU on an Apple M4 Pro, from 31 rounds (Wasm `-O0`) to 14,511 (LLVM `-O2`):
+
+| Profile | Native rounds | LLVM rounds | Wasm rounds |
+| --- | ---: | ---: | ---: |
+| O0 | 109 | 35 | 31 |
+| O1 | 1,917 | 2,104 | 626 |
+| O2 | 10,500 | 14,511 | 13,228 |
+| Os | 1,018 | 958 | 169 |
+
+AIHC `2765d7eb4` could not compile the packages unpatched: it rejected
+`Exts.wordToWord32# $ case ...`, where GHC types `f $ x` like `f x` and so
+allows an unlifted argument, and it failed at `-O0` on every target.
+[AIHC #4308](https://github.com/ai-haskell-compiler/aihc/pull/4308), merged
+as `6e24922bc`, fixes both, and a stack overflow at `-O0` behind them; the
+counts were measured with `2765d7eb4` plus that pull request, and the `-Os` to
+`-O2` counts agree within 2% with those first measured on `2765d7eb4` with the
+one line patched. AIHC commits before `6e24922bc` fail this benchmark.
+
+To resize a configuration, run its AIHC build with `--print <rounds>`, take
+the digests from `scripts/sha-digest-fixtures.py <rounds>`, and update `work`
+and `expectedDigests` in `Main.hs`.
+
 ## String metrics
 
 `string-metrics-v1` runs every function of

@@ -23,7 +23,7 @@ class FreezeTests(unittest.TestCase):
         self.assertEqual(flags["integer-logarithms"], "-check-bounds +integer-gmp")
         # Version pins are not flags.
         self.assertNotIn("text", flags)
-        self.assertEqual(parse_freeze_flags(REPO_ROOT / "benchmarks" / "sha-digest" / "cabal.project.freeze")["SHA"], "-exe")
+        self.assertEqual(parse_freeze_flags(REPO_ROOT / "benchmarks" / "sha-digest" / "cabal.project.freeze")["ppad-sha256"], "-llvm -sanitize")
 
     def test_base_only_benchmark_depends_on_base_alone(self):
         for name in ("rsa-verify", "exact-convex-hull"):
