@@ -1,10 +1,13 @@
+{-# LANGUAGE BangPatterns #-}
+
 module Main where
 
-import Data.Digest.Pure.SHA (hmacSha256, sha1, sha256, sha512, showDigest)
+import qualified Crypto.Hash.SHA256.Pure as SHA256
+import qualified Crypto.Hash.SHA512.Pure as SHA512
 import qualified Data.ByteString as Strict
-import qualified Data.ByteString.Lazy as Lazy
 import Data.Bits (shiftR, (.&.))
 import Data.Word (Word8, Word64)
+import Numeric (showHex)
 import System.Environment (getArgs)
 import System.Exit (die)
 
@@ -14,121 +17,162 @@ import System.Exit (die)
 nextSeed :: Word64 -> Word64
 nextSeed seed = seed * 6364136223846793005 + 1442695040888963407
 
--- | One 4 KiB chunk of PRNG bytes. It is built once with 'Strict.unfoldrN'
--- rather than through a list, so producing the message is a small fraction
--- of hashing it and the run measures the SHA library rather than 'base'.
+-- | One 4 KiB block of PRNG bytes, the message of every round. It is built
+-- once with 'Strict.unfoldrN' rather than through a list, so producing it is
+-- a negligible fraction of the run.
 chunk :: Strict.ByteString
 chunk = fst (Strict.unfoldrN 4096 step 42)
   where
     step :: Word64 -> Maybe (Word8, Word64)
     step seed = Just (fromIntegral ((seed `shiftR` 33) .&. 0xff), nextSeed seed)
 
--- | The message every digest is taken over: the chunk repeated to
--- 'messageChunks' * 4 KiB. SHA does not compress, so repetition costs the
--- library the same work as fresh bytes would.
-message :: Int -> Lazy.ByteString
-message messageChunks = Lazy.fromChunks (replicate messageChunks chunk)
+-- | Four hash chains. Each round hashes the chunk followed by the previous
+-- SHA-256 and SHA-512 digests, and keys each HMAC of the chunk with the
+-- previous MAC. Every round depends on the one before, so no round can be
+-- shared or skipped.
+data Chains = Chains !Strict.ByteString !Strict.ByteString !Strict.ByteString !Strict.ByteString
 
--- | Chunks of message per backend and profile. The runner passes the
--- profile and the backend, and each pair of them hashes a different amount.
--- The counts are what take an AIHC build about half a second on an Apple M4
--- Pro.
+start :: Chains
+start = Chains Strict.empty Strict.empty (Strict.take 32 chunk) (Strict.take 64 chunk)
+
+-- | The pure Haskell implementations of @ppad-sha256@ and @ppad-sha512@.
+-- Their default modules hand blocks to C routines using the CPU's SHA
+-- instructions when it has them; the @Pure@ modules never do.
+round' :: Chains -> Chains
+round' (Chains sha256 sha512 mac256 mac512) =
+  Chains
+    (SHA256.hash (chunk <> sha256))
+    (SHA512.hash (chunk <> sha512))
+    (SHA256.hmac mac256 chunk)
+    (SHA512.hmac mac512 chunk)
+
+digests :: Int -> [String]
+digests = go start
+  where
+    go (Chains a b c d) 0 = map hex [a, b, c, d]
+    go !chains n = go (round' chains) (n - 1)
+
+hex :: Strict.ByteString -> String
+hex = concatMap byte . Strict.unpack
+  where
+    byte w = (if w < 16 then ('0' :) else id) (showHex w "")
+
+-- | Rounds per backend and profile. The runner passes the profile and the
+-- backend, and each pair of them runs a different number of rounds. The
+-- counts are what take an AIHC build about half a second of CPU on an Apple
+-- M4 Pro, measured on 2026-12-17 with AIHC 2765d7eb4 plus
+-- ai-haskell-compiler/aihc#4308 (merged as 6e24922bc), which first compiled
+-- @ppad@ at every level.
+-- @--print@ prints the digests of a new count; take the expected ones from
+-- @scripts/sha-digest-fixtures.py@, not from this program.
 work :: String -> String -> Maybe (Int, [String])
 work backend profile
-  | backend == "native" = lookup profile [("O0", 42), ("Os", 196), ("O1", 2343), ("O2", 9060)] >>= withDigests
-  | backend == "llvm" = lookup profile [("O0", 11), ("Os", 200), ("O1", 3280), ("O2", 11161)] >>= withDigests
-  | backend == "wasm" = lookup profile [("O0", 9), ("Os", 43), ("O1", 704), ("O2", 7070)] >>= withDigests
+  | backend == "native" = lookup profile [("O0", 109), ("Os", 1018), ("O1", 1917), ("O2", 10500)] >>= withDigests
+  | backend == "llvm" = lookup profile [("O0", 35), ("Os", 958), ("O1", 2104), ("O2", 14511)] >>= withDigests
+  | backend == "wasm" = lookup profile [("O0", 31), ("Os", 169), ("O1", 626), ("O2", 13228)] >>= withDigests
   | otherwise = Nothing
   where
     withDigests count = (,) count <$> lookup count expectedDigests
 
--- | The SHA-1, SHA-256, SHA-512 and HMAC-SHA-256 digests a correct build
--- produces for each chunk count 'work' uses. A miscompiled library fails the
--- run rather than producing a number.
+-- | The SHA-256, SHA-512, HMAC-SHA-256 and HMAC-SHA-512 chains a correct
+-- build ends with for each round count 'work' uses, from Python's hashlib. A
+-- miscompiled library fails the run rather than producing a number.
 expectedDigests :: [(Int, [String])]
 expectedDigests =
-  [ ( 9,
-      [ "a313ff792b1543382a20c6ae7a4794d77b05462b",
-        "6adb58c3bde9d645855675be6f0f4eebe8cb96dced843e9e16ebd72a920c5986",
-        "5f5e69bad290fa0f8a6d230aec2ce0cfd260c01862db7780676500090e46c0fe9e0b7596c5094968986dc9c2cc5540c7ed41433c09a56d0e2ab53b6c2ae4a333",
-        "348a3f17d5b0fde8216a9f5b21450f59499970d26683fed79b8b8b95dceb94be"
+  [ ( 31,
+      [
+        "e7c38016d798763466c1df492074e68b8170f41f1932720c053bdab03bd68ae6",
+        "769d7854cd5d093d18894d97147b10c9ca5ec0eae9e8c64f9637cda7a827bb3c6e8bfcc293b7b987fb5ae9b365aee48305e69d7dfefb2ba2396d38c0d3b1a6b1",
+        "5208e8ec178bf17d4ba497e9c8cbf7453c9509872435dd7544060c5325e1a036",
+        "419c5b10073d5b2d1f8cae93e64f3bf94cae28f0d44568e81936a336b551cf53d7b87059c4d970035cdad0f55787cc7ba94d56da502c9bc55cab95569e672597"
       ]
     ),
-    ( 11,
-      [ "20ce255a06c8eeff3109e2334ea051d826b10053",
-        "d9ed4e80f7dee3bf85a202f3a577d5c74965aba77a15e2f64671058e53c58323",
-        "49ad47bd9a46e35a349a720596fc87b014f107de6ff958a1baea73f5e49985718e825d4ec466a54c624896ea4a692c535183034ce1d2fbfdabadb629e77ae27d",
-        "70d486ea9efd917b9df34955e214e8780f12adb6d0e30ffb4b25a1a6576dd8f6"
+    ( 35,
+      [
+        "7922054cae488971d5ff483469d0f15c45593b5b3c6d7208826ed7b38e718536",
+        "09ab23c2bb5c77cb2e467a5cd2c57323edd3e820c520ed43affd6b38fc330f9db98e791ecaad0b960ee4564b87eca03170f13c9b11c5c5ec7d58a5e0ae4a5db6",
+        "82c5770832d5725eda95c1b7290f695ce40f4dad7db911c135d23305abe9c0bf",
+        "ee59ee219afc23b008caae30bafcae74b81c728a8af8f059c0f493f47ef89aa73e382518a245766474b73222448b663733882185e0c417406dcc68f0e9649005"
       ]
     ),
-    ( 42,
-      [ "ebb0eb456d93fd3232bb5670b5529f2aafd0a6fc",
-        "f1f929c8723abb30949b2242d23f894b6a6918b37209cb83a2fb1216bbe218fb",
-        "6422c253a83b738b37bb4755294e5becea41b135aab4e367b9ebf1ed887fd383bf05219d5fad44f43de168fa9fc2d6460aecd93b18fbaffbf23d9b46f2b8e818",
-        "30bdccfa0b95485c8e3a9309b797d83cf22e7f7c0a30a75a09fbd6bde203c4a9"
+    ( 109,
+      [
+        "53997e5052b273e84b8a33d3eb97209d81b31b81da7d3a577947804022e0eaa1",
+        "9d615ff6f42dd0af73bc0d4c0d01372ae260926ca3a93e43f9c4c8dbd28f2eb0ddea774c1c96f41560554bea401b7c1462f4dc5d6ec1b7175dfe91b14f42d830",
+        "874e0e1250856c99ae12cad0043f11f7f6aebc1e8a07e99814f3b0e2056b16db",
+        "9d53e81fa8c279e03fbc6e550ef3e04592549203ba3f0d408416915cc97df4b603b38054cc7f8d66551924e6941162c7d126dfe3feb5a0d19d19074c693e624e"
       ]
     ),
-    ( 43,
-      [ "42e33e9b9e65c1e45cebd692919c40ce126b79f4",
-        "24944455ff9fa5b7dbd5fb3e66b95ee31a516adbb18462f99007c844d37852cf",
-        "f2854ff07ed9fd9d5ebd5e5200e7f82e408b064bc26f75c8f0076771c07c6bd226df999d6824b8a9957a98ce78e5d01f8f9794d4ef9ea7b1ede358185bb270e3",
-        "cf6625e15b99e8914f534df0a3c065f29472b3410c19536e34d53418a88c38d3"
+    ( 169,
+      [
+        "19465d1ced81e34e253c5f243917cd071ee5f083f1af849e831f5a954e2afe07",
+        "8466808848ef71367df741749ea2d16f383cfc6fbca65a0c85a02441a86c87f6295f674d1393eba4a1a1d78379645e9a7ed3917079ae2282f5de2ba3cc004763",
+        "5d1eeeca064cf80b3e3dac90b9679987f4429d469c6d3e0fb6fcbe97d3fcdfa8",
+        "a0d9024a6c8b7c0478217abe1b0f3e2d4cd14100e98865ebd2d6b1697cf28c6c8c63a52c4cdb54ffc6261a5643c65ca1ef3653fd1f92eee8ed5245d65320c274"
       ]
     ),
-    ( 196,
-      [ "a7509ea6f998338f7d2f2d11ee2e8432e01d4265",
-        "e400e00d9681f3cbf5faabcf445c813e6e871af842ae600356743da8095cd288",
-        "57c732f4397dfa0bb1e0171c12c718b74f969f62a331ba62fb604a3987162d0aa8b2dbc3a86d6b4d1078859475313ccb67eb2233eb6632fc333c661ed88a529a",
-        "8d3468850a4d533523d03133199cb52ef36d18ce2a3e244ca10e5d4ab26e453f"
+    ( 626,
+      [
+        "db6a68b545f3a049c0be7da90ef96c540bbadfa44aeebaae2723ae57b3712d7c",
+        "e88a62e4d12881112220c6287ebd130888e43605ab35611d848b71d34a2775af005cad52b783311e4b0c9fb7b71c12692ec37a6c3d65e5aaccdf6e7716cbff87",
+        "35e2ae5e934fe9210848eb198ce3d59ad3d09b5f36c5a2bd878da122bc6ee6b0",
+        "d2f53f3fa1c2d44d32102b362eaffa028a8e891af592025fe062d54ccb4943d0a581e70a997bb0984daaade686b6a2e1b1ca82eddc855eb55d2b04718ad87f04"
       ]
     ),
-    ( 200,
-      [ "929af002eb6c5e36a879b18e54d1f8d13f8bd482",
-        "99eecbfd1cf1cebea121e5868965bb854fbb44ae4550d4116414da7d41f71128",
-        "aef03198b036e50ef12c9967c9af2e569351294d8871c417659c3503b00b79c31833640eda98e29548192595f5d6fc7d7b1c51b2ae7c4885465cd2ffe943f3c3",
-        "42dc471af259f4c2ab0dc1a83372b14d3434adb4866cfb77216f2d722ec30286"
+    ( 958,
+      [
+        "9c841d320730c3c6d24f192b114c32f0010711f2c0ec6463a20c045154b12eb9",
+        "9de2423fb6cd9e7b94af1d00af6bd97af5834b6dcea6b3fa9bcc2114cf93eff3952c32878d494962f34f86a688bc0bc20bcac8776a1ec6055ad21c731eeddc34",
+        "429e34a1c251c7bbb3950d0b67d257b70344a9558c7626c88f3011c343d03add",
+        "910b032b6380e340dd584f1b17212aec1c37ca54c66ef5a63a5da6fa8d82b69049028ed736beb0ec8116a24a492af574c0d046d9c8a58684756a32e51a29dc4e"
       ]
     ),
-    ( 704,
-      [ "6a001757bdbdc512c2a27e6d30ac9d47eb76bf56",
-        "b60aad93ce56f269f859e023a18de9a67def004ff1cbe1b3b3d86f4f51f9f4c9",
-        "e44c205c0edf78c8db567b71ee728f0e31657eab5d548640a75fee101fab0441a2446002bc1b48503be6b9bef30f73780c47e0a8ef79fafa76f580f226f65eb9",
-        "50575fe52d451019fcafd8936aabe854364c30c4ee1e5562bda3fe10a5b8a3f8"
+    ( 1018,
+      [
+        "a46c7471ba6469577a309b8da5dd60e34a02fd21f631cac695b581d3e6a9fb4a",
+        "7eb8a92f23c771a74d7e09c9df601ac6e44a430a78fe77cfee2569e446b7b4d54bfff49bc6340f6ba83415cacd79d147ae8aec0995e679c6e14f977f29f03093",
+        "3b2836c6b52b0e63ba19f3bcf3c460c6b3bbba3bce884b7175bde086c3afc875",
+        "075edd48469eb1bf07229fb09fcb7b3144538f131ffa17d796f4c4034d790816d0f0a89958fd86bee00e58939f3ccefc915aca47416db7cb6002b752b50404eb"
       ]
     ),
-    ( 2343,
-      [ "13ea99183ec76d9dc7f643b8e6e3a290181affc1",
-        "fc18d3f12d3e5ac733c57058d0f71693e78a8985f5391fed561f730eeb057aad",
-        "f77e80a007aace561331f77d260a778ad270a6cac05f0ffdb9766dc294870ddb2318781aea7e7baf04486df76247b7436ce3fbe393ec9ab456692545a5762200",
-        "85c7c58acabe8b254df3a089034c582ca9e8e56c7b8aae0b8fe13938f6085fd3"
+    ( 1917,
+      [
+        "11be751418e74da4d3c49893802911700f525a265e41be461b527b0add1c5e8d",
+        "407bd969b0c823a3b9a7f9bd084eade992df1d286d2266c571b2114a2a4286b67502dbf20ebfef403876d8eea1aa6f0514bcab94d0bc84fc31bd534bfa4bc9cd",
+        "105eed7b6c4ed654b03428ba35eab4b0a173a2266b3dbfb5ba397a0a4f3f92b2",
+        "117132b4e105271afca987e49a74581364814001f1f1191351bdefbe5d7e791d0c33c6501e274f39850a8e6d09283067e684b3e0ad48d6dfd2cf32cc3b7edbf2"
       ]
     ),
-    ( 3280,
-      [ "34c263a58a4f943c9e9f366bbaa9d87862cba5cb",
-        "f2fd81e0955b148ef94fb95a15a9470d02a2fd5f184d385ac5d37a081ea24a15",
-        "16545f9354e5ffcd62eeadf91dac7c1bac95d51b0045f8f7a08b3fdbaf7d010915f3adbbb95d527247c56fad07b277e776b47804c8c5353cb654e260b8875109",
-        "cded0bef2d2aff783416262e450e7169622e63d9dc05eb2f85e6ff5ba37d9f15"
+    ( 2104,
+      [
+        "3c42bc647f31c28b1b078725537dc68abd6152cbd16c07a00b25af897aeebbf7",
+        "baf3d3e080a4f7bd4a7e3e1c1802f6a188584df1e83b8ceb45001440732b4abbe6b5dcfa17c72a3b829c1c453cab2029ee8b4e4b23ae64d99539553c7f9a8b58",
+        "bd64bc7f0a866b349cf1038ed2ef51e26bba5c75b25332ac0442b7af77975fa4",
+        "6f3b3150362e3575ea81e41e3d076e86e91f3fed99ea2db8a1462174566883010e7f5af520ba9cc5bdab71d4e159f8cc54c320583d4689b913677b63e9368426"
       ]
     ),
-    ( 7070,
-      [ "a72deb7d81d8528f855068b1aad41a202556e8c7",
-        "f97ad47f2a3be88be38a4fb8f09d878b47712cd10ca5ed57ec52505ad90c73b5",
-        "7fb03f0daadc38566a49599401820b89ae741a01a35744301045ce5ba7f39517e9eabebfb9ec03dfb34f2623de6ae97979f594bc5dcb5b68492bbf11889553f0",
-        "3e26f8a1b2f62c77537c677bc87395cd7ad9b782c63dab15ee7d2e3cf8e9c216"
+    ( 10500,
+      [
+        "b5152812bb1024ee0b3eff9f4b362d2431b67845874a7c5a7f3627f90f46caa5",
+        "058d9caca70b3f3d0287c144614d54e171dea44f9e057726f123c9e2387a88da7b4e98d28af8491fc3f9eed1f94a61cc74b04e6aa928f918a5caf353971a7f94",
+        "721ce14b2080e1d5727fa07fa88f07f8f7b4765c4682af24b40c5ba85dc00d47",
+        "25e6867d3b2aa12f443a4a66f08c05c9ccd15c3ec5d855814c3af2598becf9bdaecaed9e611996f3de3b99aabd84c3b368f6882203cbf4d29e89e2ed8cfbffa6"
       ]
     ),
-    ( 9060,
-      [ "2e7c0552bf77385745b1e7078e431c39677dac5e",
-        "bca21619de2edf3754b40ac49f87d238a775d839387522cdfb57b78748d7dfea",
-        "ddee1ad3eb43922628735ff7afc04ff03e3c27c4bd251da9b425c6c8932b7b9775cae093226c7593c4e3df4f7ad4ca992aed1c230cc21b5f2a6922909e28dc23",
-        "62f852e33c18afc68cd900cf140971ad61b6ce98aa311b89091b214e01de456b"
+    ( 13228,
+      [
+        "a3104af2d0d97050281fe48e38dc155e499eab4870bc06c6c11c565db0146568",
+        "8d243b66df08980a387d2c1e9f9557528fad50db88d4809cbb53fa67b21f073bff455abf2f114cad239decd41ea9afaa91c94965d2df116b1b8993a885e72b8f",
+        "b9b4c138a3603fb402ac34e1259731999d15f5d0c678ab0dde6962aa76d5a076",
+        "784ab702566b2b194065957a15c26624a90a39ec611a4dc21739dfbf4b5831ffd573afb41221cc7c442d3fd0082337dfa7fae14ac1d2bf16bff5c381b6421f81"
       ]
     ),
-    ( 11161,
-      [ "5c2b878cc7d303f643a60c3e74bdb80278c10153",
-        "4ea1d1652ddc7cbd7463cbe153854c301a35bb942351fbc65293cbfed064e7f2",
-        "1d8dfe162ce2e2b3a919455048a42f88cbe23a2598c973054b7c2b8556a895d1ff511e269ed405d44fc5e268d891f4727c6006c7167582b96e2624f5d9b057e1",
-        "5e4c9463610fe31d5ed1f0c53e5c7380a50800ddc4d1162948aa5d134b098688"
+    ( 14511,
+      [
+        "0d7326acd7a2bb7b595409d9ed7ab4a28420d3b948a0b676716c035c632d85bd",
+        "0dd3c8f64f8fc72aaaf435bc7b33ac13540cf4885e5bc4f9e9a716e8749d71bd05096b03f4332e267d77c9391798ad7f53a8b22a028ba34bc65a33e45ecba6c1",
+        "182ad9d9d462444be592af4511cc81bba97992367f4987738aba4548d73fab7b",
+        "407b920b89038d4ae07c535a0c234be620fbe942da99a629b2163ada4ef8bebe13a8dc7c3db92ef47fb1af8fd5f3bb6073c13ddc7cb6bb9a75c3765b54a85054"
       ]
     )
   ]
@@ -136,14 +180,10 @@ expectedDigests =
 main :: IO ()
 main = do
   args <- getArgs
-  (chunks, expected) <- case args of
-    [profile, backend] | Just found <- work backend profile -> pure found
-    _ -> die "usage: sha-digest <O0|Os|O1|O2> <native|llvm|wasm>"
-  let body = message chunks
-      digests =
-        [ showDigest (sha1 body),
-          showDigest (sha256 body),
-          showDigest (sha512 body),
-          showDigest (hmacSha256 (Lazy.fromStrict (Strict.take 32 chunk)) body)
-        ]
-  putStrLn (if digests == expected then "ok" else "fail")
+  case args of
+    [profile, backend] | Just (rounds, expected) <- work backend profile ->
+      putStrLn (if digests rounds == expected then "ok" else "fail")
+    ["--print", rounds] -> do
+      mapM_ putStrLn (digests (read rounds))
+      die "printed"
+    _ -> die "usage: sha-digest <O0|Os|O1|O2> <native|llvm|wasm> | --print <rounds>"

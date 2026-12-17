@@ -65,7 +65,7 @@
       "expected_stdout": "ok\n"
     },
     {
-      "id": "sha-digest-v1",
+      "id": "sha-digest-v2",
       "package": "sha-digest",
       "source": "benchmarks/sha-digest",
       "profile_argument": true,

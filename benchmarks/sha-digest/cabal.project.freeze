@@ -1,17 +1,16 @@
 active-repositories: hackage.haskell.org:merge
-constraints: any.SHA ==1.6.4.4,
-             SHA -exe,
-             any.array ==0.5.8.0,
-             any.base ==4.21.2.0,
-             any.binary ==0.8.9.3,
+constraints: any.base ==4.21.2.0,
              any.bytestring ==0.12.2.0,
-             any.containers ==0.7,
              any.deepseq ==1.5.1.0,
              any.ghc-bignum ==1.3,
              any.ghc-boot-th ==9.12.4,
              any.ghc-internal ==9.1204.0,
              any.ghc-prim ==0.13.0,
+             any.ppad-sha256 ==0.3.7,
+             ppad-sha256 -llvm -sanitize,
+             any.ppad-sha512 ==0.2.6,
+             ppad-sha512 -llvm -sanitize,
              any.pretty ==1.1.3.6,
              any.rts ==1.0.3,
              any.template-haskell ==2.23.0.0
-index-state: hackage.haskell.org 2026-09-10T11:00:24Z
+index-state: hackage.haskell.org 2026-11-23T12:42:18Z
