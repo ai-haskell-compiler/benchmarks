@@ -811,6 +811,12 @@ The counts on Linux are of user mode only. macOS has no counter of user mode
 only: `ri_instructions` includes the kernel, and no other field of
 `proc_pid_rusage` separates them.
 
+So the load of a Mac changes its counts. Two scores of one compiler, at load
+averages of 60 and 25, differed by 0.9% to 1.4% in the compile count at `-O1`,
+while the two sides of each score differed by 0.2%. A stored baseline from a
+quiet hour can thus give a wrong `worse` in a busy one. If the load is
+different, use `--fresh-baseline`.
+
 It is built to be run after every change to a pass, so it does no work it
 can avoid:
 
