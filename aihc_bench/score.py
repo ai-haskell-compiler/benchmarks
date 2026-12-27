@@ -69,7 +69,8 @@ MINIMUM_EFFECT = 0.005
 #: one when a change moves the costs. Version 1 had no number: it compiled
 #: with ``-N``, it ran the programs at random addresses, and only the first
 #: compile of a cell built the dependencies. Version 2 gave all cells of a
-#: side one store, and other programs ran between the runs of a cell.
+#: side one store, and other programs ran between the runs of a cell, and a compile on
+#: macOS had random addresses.
 MEASUREMENT_METHOD = 3
 
 

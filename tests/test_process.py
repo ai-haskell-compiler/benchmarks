@@ -8,7 +8,7 @@ from pathlib import Path
 
 from aihc_bench import counters
 from aihc_bench.counters import CounterSession
-from aihc_bench.process import remove_stale_cabal_semaphores, run_command, run_measured, run_measured_fixed, utf8_locale
+from aihc_bench.process import remove_stale_cabal_semaphores, run_command, run_command_counted, run_measured, run_measured_fixed, utf8_locale
 
 
 @unittest.skipUnless(hasattr(__import__("os"), "wait4"), "wait4 is required")
@@ -62,6 +62,13 @@ class ProcessTests(unittest.TestCase):
         fixed = {run_measured_fixed(command, Path("."), 10).stdout for _ in range(4)}
         self.assertEqual(len(fixed), 1)
         # The runner has its own setting back.
+        self.assertGreater(len({run_measured(command, Path("."), 10).stdout for _ in range(4)}), 1)
+
+    @unittest.skipUnless(sys.platform == "darwin", "only macOS has this flag of posix_spawn")
+    def test_a_counted_command_has_the_same_addresses_each_time_on_macos(self):
+        command = [sys.executable, "-c", "import ctypes; print(ctypes.cast(ctypes.pythonapi.Py_GetVersion, ctypes.c_void_p).value)"]
+        fixed = {run_command_counted(command, Path("."), 10).stdout for _ in range(4)}
+        self.assertEqual(len(fixed), 1)
         self.assertGreater(len({run_measured(command, Path("."), 10).stdout for _ in range(4)}), 1)
 
     def test_reads_stats_written_by_the_process_and_removes_the_file(self):

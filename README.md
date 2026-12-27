@@ -794,7 +794,8 @@ These measures keep the spread of the instruction counts small:
 - A compile that counts runs with `--offline`. If a package is not in the
   cache of `aihc`, one more compile with the network fills the cache and does
   not count.
-- On Linux, each program runs at fixed addresses. macOS does not need this.
+- On Linux, each program runs at fixed addresses, and on macOS each compile
+  does. In the other two cases, fixed addresses did not decrease the spread.
 - Each side has a copy of its compiler and of its checkout. The paths of the
   two sides have the same length, because a program does more work for a
   longer path. If a length differs, the command stops with a message.

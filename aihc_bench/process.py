@@ -13,7 +13,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, Iterator, Optional
+from typing import Any, Callable, Dict, Iterable, Iterator, Optional, Sequence
 
 from . import counters
 from .stats import StatsError, read_stats_file
@@ -94,8 +94,9 @@ def fixed_address_layout() -> Iterator[None]:
     in a million. A child inherits the personality of the runner, so the
     runner sets its own and puts it back.
 
-    This does nothing on macOS, where it did not decrease the spread, and in
-    a container that does not permit the call.
+    This does nothing in a container that does not permit the call, and on
+    macOS, where it did not decrease the spread of the runs. For the compiles
+    on macOS, see ``exec_at_fixed_addresses``.
     """
     if not sys.platform.startswith("linux"):
         yield
@@ -111,6 +112,30 @@ def fixed_address_layout() -> Iterator[None]:
             personality(previous)
 
 
+#: The flags of ``posix_spawn`` on macOS: replace the calling process, and do
+#: not randomize the addresses. The second one is not in the public headers.
+#: ``lldb`` uses it.
+_POSIX_SPAWN_SETEXEC = 0x0040
+_POSIX_SPAWN_DISABLE_ASLR = 0x0100
+
+
+def exec_at_fixed_addresses(argv: Sequence[str], environment: Dict[str, str]) -> None:
+    """Replace this process with a command at fixed addresses, on macOS.
+
+    This is for ``preexec_fn`` of ``subprocess``. The instruction count of
+    the compiler changes with the addresses. With fixed ones, the standard deviation of the instruction count of a compile
+    decreased by 30% to 72% in seven comparisons on an Apple M4 Pro. If the
+    call fails, this returns and ``subprocess`` starts the command as usual.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    attributes = ctypes.c_void_p()
+    libc.posix_spawnattr_init(ctypes.byref(attributes))
+    libc.posix_spawnattr_setflags(ctypes.byref(attributes), ctypes.c_short(_POSIX_SPAWN_SETEXEC | _POSIX_SPAWN_DISABLE_ASLR))
+    arguments = (ctypes.c_char_p * (len(argv) + 1))(*map(os.fsencode, argv), None)
+    variables = (ctypes.c_char_p * (len(environment) + 1))(*(os.fsencode(f"{name}={value}") for name, value in environment.items()), None)
+    libc.posix_spawnp(None, os.fsencode(argv[0]), None, ctypes.byref(attributes), arguments, variables)
+
+
 def run_measured(
     command: Iterable[str],
     cwd: Path,
@@ -119,6 +144,7 @@ def run_measured(
     stats_file: Optional[str] = None,
     stats_format: Optional[str] = None,
     open_counters: Callable[[], counters.CounterSession] = counters.open_session,
+    before_exec: Optional[Callable[[Sequence[str], Dict[str, str]], None]] = None,
 ) -> ProcessMeasurement:
     """Run one benchmark process and measure it through ``wait4``.
 
@@ -130,6 +156,9 @@ def run_measured(
     It is removed before the process starts, so a file present afterwards was
     written by this invocation. A process that writes nothing is measured
     without runtime statistics rather than failing.
+
+    ``before_exec`` gets the command and its environment in the new process,
+    before the command starts there.
     """
     argv = list(command)
     if not argv:
@@ -152,6 +181,7 @@ def run_measured(
             stderr=stderr_file,
             start_new_session=True,
             env=environment,
+            preexec_fn=functools.partial(before_exec, argv, environment) if before_exec else None,
         )
         timed_out = False
         usage = None
@@ -264,13 +294,15 @@ def run_command_counted(
     ``instructions``, which is ``None`` on a machine without counters. On
     Linux the instructions include every child. On macOS they are those of
     the command's own process, so the C compiler and the linker that a
-    compiler starts are not in them.
+    compiler starts are not in them. On macOS the command runs at fixed
+    addresses.
 
     A command that runs out of time raises ``subprocess.TimeoutExpired``, as
     ``run_command`` does.
     """
     argv = list(command)
-    measured = run_measured(argv, cwd, timeout_seconds, environment_overrides)
+    before_exec = exec_at_fixed_addresses if sys.platform == "darwin" else None
+    measured = run_measured(argv, cwd, timeout_seconds, environment_overrides, before_exec=before_exec)
     if measured.timed_out:
         raise subprocess.TimeoutExpired(argv, timeout_seconds)
     completed = subprocess.CompletedProcess(
