@@ -239,16 +239,17 @@ def without_build_cache(cell: Cell) -> Cell:
     return replace(cell, compile_environment={**cell.compile_environment, "AIHC_CACHE": "off"})
 
 
-def baseline_is_complete(record: Optional[Dict[str, Any]]) -> bool:
+def baseline_is_complete(record: Optional[Dict[str, Any]], compiles: int = 1, runs: int = 1) -> bool:
     """Whether a stored side A can stand in for a new measurement.
 
     Only instruction counts are the same on a later day. A record with a
-    sample that has none is not used.
+    sample that has none is not used, and neither is one with fewer compiles
+    or runs than this score asks of side B.
     """
     if not record or record.get("status") != "ok":
         return False
-    lists = (record.get("compile_samples"), record.get("samples"))
-    return all(samples and all(sample.get("instructions") for sample in samples) for samples in lists)
+    lists = ((record.get("compile_samples") or [], compiles), (record.get("samples") or [], runs))
+    return all(len(samples) >= max(wanted, 1) and all(sample.get("instructions") for sample in samples) for samples, wanted in lists)
 
 
 def run_score(
@@ -283,7 +284,7 @@ def run_score(
         for key in keys:
             if key[0] in experiments:
                 record = baselines.score_baseline(sides[0].sha, platform_id, experiments[key[0]], key[1])
-                if baseline_is_complete(record):
+                if baseline_is_complete(record, compile_rounds if weights[levels[key[1]]].compile else 1, rounds):
                     stored[key] = record
     build_a = any(key not in stored for key in keys)
     if stored:
@@ -470,10 +471,9 @@ def _score_level(
     upper = resampled[int((1 + CONFIDENCE) / 2 * (len(resampled) - 1))]
     result["change"] = math.exp(change) - 1
     result["interval"] = (math.exp(lower) - 1, math.exp(upper) - 1)
-    threshold = math.log1p(minimum_effect)
-    if upper < 0 and change <= -threshold:
+    if upper < 0 and result["change"] <= -minimum_effect:
         result["verdict"] = "better"
-    elif lower > 0 and change >= threshold:
+    elif lower > 0 and result["change"] >= minimum_effect:
         result["verdict"] = "worse"
     else:
         result["verdict"] = "no difference"

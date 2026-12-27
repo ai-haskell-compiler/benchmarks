@@ -100,6 +100,13 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(score_report(results)["levels"][0]["verdict"], "no difference")
         self.assertEqual(score_report(results, minimum_effect=0.001)["levels"][0]["verdict"], "better")
 
+    def test_the_minimum_effect_is_a_change_of_the_score_and_not_of_its_logarithm(self):
+        # A ratio of 0.99502 is a decrease of 0.498%, below the minimum of 0.5%.
+        results = [entry("fib", "O2", side(1, 1000000, 1), side(1, 995020, 1))]
+        self.assertEqual(score_report(results)["levels"][0]["verdict"], "no difference")
+        results = [entry("fib", "O2", side(1, 1000000, 1), side(1, 994900, 1))]
+        self.assertEqual(score_report(results)["levels"][0]["verdict"], "better")
+
     def test_a_change_inside_the_noise_gets_no_verdict(self):
         a = {"status": "ok", "compile_samples": [{"artifact_bytes": 1}], "samples": [{"instructions": value} for value in (100, 140, 90, 120, 105)]}
         b = {"status": "ok", "compile_samples": [{"artifact_bytes": 1}], "samples": [{"instructions": value} for value in (95, 135, 88, 99, 125)]}
@@ -301,6 +308,10 @@ class CompileTests(unittest.TestCase):
         self.assertFalse(baseline_is_complete(dict(good, status="run_failed")))
         self.assertFalse(baseline_is_complete(dict(good, samples=[{"instructions": 7}, {"instructions": None}])))
         self.assertFalse(baseline_is_complete(dict(good, compile_samples=[])))
+        # A score that asks for more samples than the record has measures side A again.
+        self.assertTrue(baseline_is_complete(good, compiles=1, runs=2))
+        self.assertFalse(baseline_is_complete(good, compiles=2, runs=2))
+        self.assertFalse(baseline_is_complete(good, compiles=1, runs=3))
 
     def test_compile_cells_records_what_a_counted_compile_cost(self):
         with tempfile.TemporaryDirectory() as directory:
