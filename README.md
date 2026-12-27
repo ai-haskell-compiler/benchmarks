@@ -749,8 +749,8 @@ never uploaded.
 ## Scoring a change to the optimizer
 
 ```console
-nix run . -- score main --worktree /path/to/aihc
-nix run . -- score HEAD~1 HEAD --level O0 --level O1 --markdown
+nix run . -- score main --worktree /path/to/aihc --level O1
+nix run . -- score HEAD~1 HEAD --level O0 --level O1 --level O2 --level Os --markdown
 ```
 
 `score` answers one question for each optimization level: is build B better
@@ -798,7 +798,10 @@ can avoid:
 - A level that gives the compile no weight compiles each cell once.
 - `--compiler PATH` takes an `aihc` already built from the `--worktree`
   checkout, such as an incremental build, in place of a Nix build of side B.
-- `--level` and `--bench` narrow the run to the plan being worked on.
+- `--level` is required: work on an optimization targets one level, so
+  only that one is measured. Naming all four is the check, made once at
+  the end, that the others did not get worse. `--bench` narrows the run
+  further.
 
 The verdict of a level is `better` or `worse` only when the change is at
 least `--minimum-effect` (0.5%) and its bootstrap 95% interval excludes zero;

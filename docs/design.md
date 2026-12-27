@@ -250,7 +250,7 @@ aihc-bench plan      [--fetch]                 show coverage and next commit
 aihc-bench run       [--all] [--until HH:MM] [--upload] [--jobs N]
 aihc-bench compare   <A> <B> [--worktree PATH] [--bench ID...] [--profile O0|O1|O2|Os]
                      [--config ID...] [--rounds N] [--markdown]
-aihc-bench score     <A> <B> [--worktree PATH] [--bench ID...] [--level O0|O1|O2|Os...]
+aihc-bench score     <A> <B> --level O0|O1|O2|Os... [--worktree PATH] [--bench ID...]
                      [--backend native|llvm|wasm] [--rounds N] [--compile-rounds N]
                      [--compiler PATH] [--fresh-baseline]
                      [--minimum-effect PERCENT] [--markdown] [--json]

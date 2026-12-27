@@ -598,7 +598,7 @@ def _parser() -> argparse.ArgumentParser:
     score.add_argument("--worktree", help="use this AIHC checkout, including uncommitted changes, as side B")
     score.add_argument("--aihc-repo", help=_REPO_HELP)
     score.add_argument("--bench", action="append", default=[], metavar="ID", help="benchmark id; repeatable, default all")
-    score.add_argument("--level", action="append", default=[], choices=list(LEVEL_WEIGHTS), help="optimization level; repeatable, default all")
+    score.add_argument("--level", action="append", required=True, choices=list(LEVEL_WEIGHTS), help="the optimization level to score; repeat it to check other levels too")
     score.add_argument("--backend", choices=list(SCORE_BACKENDS), default="native")
     score.add_argument("--compiler", metavar="PATH", help="an aihc executable already built from the --worktree checkout; without it, Nix builds side B")
     score.add_argument("--fresh-baseline", action="store_true", help="measure side A again and do not use or keep a stored baseline")
