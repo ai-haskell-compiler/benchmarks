@@ -64,6 +64,10 @@ CONFIDENCE = 0.95
 #: Without it, a pass whose effect is near zero changes level each time that
 #: someone measures it.
 MINIMUM_EFFECT = 0.005
+#: How much longer than its limit a compile can take when several go at the
+#: same time. The limit is for a compile that has all processors. With one
+#: thread, 5 others, and a busy machine, two compiles of 250 s took 600 s.
+PARALLEL_TIMEOUT_FACTOR = 3
 #: How this version compiles and runs a cell. A stored side A of a different
 #: method has different costs for the same compiler, so it is not used. Add
 #: one when a change moves the costs. Version 1 had no number: it compiled
@@ -236,6 +240,9 @@ def compile_interleaved(
     def compile_one(item: Tuple[Key, int]) -> Dict[str, Any]:
         key, index = item
         cell = keyed[index][key]
+        if jobs > 1:
+            limit = float(cell.benchmark.get("compile_timeout_seconds", timeout))
+            cell = replace(cell, benchmark={**cell.benchmark, "compile_timeout_seconds": limit * PARALLEL_TIMEOUT_FACTOR})
         try:
             with enter_side(index):
                 return compile_offline(compile_all, cell, root, timeout)
