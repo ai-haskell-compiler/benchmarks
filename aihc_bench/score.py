@@ -95,6 +95,13 @@ COST_METRICS = (("instructions", "instructions"), ("cpu_time", "cpu_time_ns"))
 #: How the samples of a cost metric become one number, by sample field.
 ESTIMATES: Dict[str, Callable[[Sequence[float]], float]] = {"instructions": statistics.median, "cpu_time_ns": min, "artifact_bytes": statistics.median}
 
+#: Packages that the score leaves out on macOS. They read thousands of files,
+#: and there the counts include the kernel. A program that only reads the files
+#: of ``aihc-cpp-stackage`` retires 5.85 G instructions, and the benchmark at
+#: ``-O1`` retires 8.2 G. The reads cost 8% to 18% more when the files are not
+#: in the cache.
+FILE_READING_PACKAGES = ("aihc-cpp-stackage", "aihc-parser-stackage")
+
 SCORE_BACKENDS = ("native", "llvm", "wasm")
 
 
@@ -104,12 +111,17 @@ def select_score_configuration(
     benchmarks: Iterable[str] = (),
     levels: Iterable[str] = (),
     backend: str = "native",
+    platform_id: str = "",
 ) -> Dict[str, Any]:
-    """The AIHC configurations of one backend, for the wanted levels and benchmarks."""
+    """The AIHC configurations of one backend, for the wanted levels and benchmarks.
+
+    On macOS, ``left_out`` has the benchmarks of ``FILE_READING_PACKAGES``.
+    """
     wanted_benchmarks = set(benchmarks)
     wanted_levels = set(levels) or set(LEVEL_WEIGHTS)
     selected = dict(config)
     selected["benchmarks"] = [item for item in config["benchmarks"] if not wanted_benchmarks or item["id"] in wanted_benchmarks]
+    selected["left_out"] = []
     selected["configurations"] = [
         item
         for item in config["configurations"]
@@ -128,8 +140,12 @@ def select_score_configuration(
     if ambiguous:
         # One cell for each benchmark and level, or a benchmark would count twice.
         raise CompareError(f"more than one AIHC {backend} configuration for a level: {ambiguous}")
+    if platform_id.endswith("-darwin"):
+        selected["left_out"] = [item["id"] for item in selected["benchmarks"] if item.get("package") in FILE_READING_PACKAGES]
+        selected["benchmarks"] = [item for item in selected["benchmarks"] if item["id"] not in selected["left_out"]]
     if not selected["benchmarks"]:
-        raise CompareError("nothing to score after filtering")
+        reason = f": {', '.join(selected['left_out'])} have no score on macOS, because the counts include the kernel" if selected["left_out"] else ""
+        raise CompareError(f"nothing to score after filtering{reason}")
     return selected
 
 
@@ -431,6 +447,7 @@ def run_score(
         "rounds": rounds,
         "compile_rounds": compile_rounds,
         "stored_baseline_cells": len(stored),
+        "left_out": config.get("left_out", []),
         "sides": [{"label": side.label, "sha": side.sha, "worktree": str(side.worktree)} for side in sides],
         "results": results,
     }
@@ -621,6 +638,8 @@ def format_score(report: Dict[str, Any], markdown: bool = False) -> str:
     ]
     if report.get("stored_baseline_cells"):
         lines.append(f"Side A: {report['stored_baseline_cells']} of {len(report['results'])} cells come from the stored baseline of an earlier run.")
+    if report.get("left_out"):
+        lines.append(f"Left out on macOS, because the counts include the kernel: {', '.join(report['left_out'])}.")
     if "cpu_time" in (score["compile_metric"], score["run_metric"]):
         lines.append("This machine gave no instruction counts. CPU time has more noise, so small changes get no verdict.")
     lines.append(f"A verdict needs a change of at least {score['minimum_effect'] * 100:g}% and a 95% interval that excludes zero.")

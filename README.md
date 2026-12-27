@@ -795,6 +795,13 @@ These measures keep the spread of the instruction counts small:
   cache of `aihc`, one more compile with the network fills the cache and does
   not count.
 - On Linux, each program runs at fixed addresses. macOS does not need this.
+- Each side has a copy of its compiler and of its checkout. The paths of the
+  two sides have the same length, because a program does more work for a
+  longer path. If a length differs, the command stops with a message.
+
+On macOS, the score leaves out `aihc-cpp-stackage` and
+`aihc-parser-stackage`. They read thousands of files, so most of what they
+cost there is work of the kernel.
 
 The counts on Linux are of user mode only. macOS has no counter of user mode
 only: `ri_instructions` includes the kernel, and no other field of
@@ -812,9 +819,10 @@ can avoid:
   comparable between runs made in the same minutes. A baseline of a different
   measurement method (`MEASUREMENT_METHOD` in `aihc_bench/score.py`) is not
   used either.
-- With counters each side compiles and runs every cell twice, which is
-  enough to see the spread; without them it takes three compiles and five
-  runs.
+- With counters each side compiles every cell once and runs it once, after a
+  warm-up run; without them it takes three compiles and five runs. One sample
+  shows no spread, so only `--minimum-effect` separates a change from the
+  noise. `--rounds` and `--compile-rounds` take more samples.
 - A level that gives the compile no weight compiles each cell once.
 - `--compiler PATH` takes an `aihc` already built from the `--worktree`
   checkout, such as an incremental build, in place of a Nix build of side B.

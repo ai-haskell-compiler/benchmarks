@@ -126,7 +126,7 @@ def _dispatch(
             side_b = worktree_side(Path(arguments.worktree), Path(arguments.compiler) if arguments.compiler else None)
         else:
             side_b = resolve_side(repository, arguments.b, cache)
-        selected = select_score_configuration(config, benchmarks=arguments.bench, levels=arguments.level, backend=arguments.backend)
+        selected = select_score_configuration(config, benchmarks=arguments.bench, levels=arguments.level, backend=arguments.backend, platform_id=platform_id)
         report = run_score(
             config=selected,
             platform_id=platform_id,
@@ -142,7 +142,7 @@ def _dispatch(
         )
         database.record_adhoc(report)
         if arguments.json:
-            print(json.dumps({key: report[key] for key in ("id", "created_at", "platform", "rounds", "compile_rounds", "stored_baseline_cells", "sides", "score")}, indent=2))
+            print(json.dumps({key: report[key] for key in ("id", "created_at", "platform", "rounds", "compile_rounds", "stored_baseline_cells", "left_out", "sides", "score")}, indent=2))
         else:
             print(format_score(report, markdown=arguments.markdown))
         return

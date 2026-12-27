@@ -194,6 +194,7 @@ def build_side_cells(
     for target, detail in setup_errors.items():
         log(f"[{side.label}] runtime for {target} unavailable: {detail.splitlines()[0]}")
     archive = _archive_store(store)
+    log(f"[{side.label}] the store is ready")
     return build_cells(
         config,
         platform_id,

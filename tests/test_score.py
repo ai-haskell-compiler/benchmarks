@@ -178,6 +178,17 @@ class ScoreTests(unittest.TestCase):
             select_score_configuration(doubled, levels=["O2"])
 
 
+    def test_macos_leaves_out_the_benchmarks_that_read_many_files(self):
+        reader = {"id": "reader-v1", "package": "aihc-cpp-stackage", "source": "reader", "expected_stdout": "ok\n"}
+        config = dict(CONFIG, benchmarks=[*CONFIG["benchmarks"], reader])
+        everywhere = select_score_configuration(config, levels=["O2"], platform_id="x86_64-linux")
+        self.assertEqual(([item["id"] for item in everywhere["benchmarks"]], everywhere["left_out"]), (["fib", "fact", "reader-v1"], []))
+        macos = select_score_configuration(config, levels=["O2"], platform_id="aarch64-darwin")
+        self.assertEqual(([item["id"] for item in macos["benchmarks"]], macos["left_out"]), (["fib", "fact"], ["reader-v1"]))
+        with self.assertRaisesRegex(CompareError, "the counts include the kernel"):
+            select_score_configuration(config, benchmarks=["reader-v1"], levels=["O2"], platform_id="aarch64-darwin")
+
+
 class CompileTests(unittest.TestCase):
     def _cells(self, root):
         (root / "fib.hs").write_text("main = putStrLn \"ok\"\n")
