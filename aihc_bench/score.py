@@ -275,10 +275,10 @@ def with_one_thread(cell: Cell) -> Cell:
 def compile_offline(compile_all: Callable[..., List[Tuple[Cell, Dict[str, Any]]]], cell: Cell, root: Path, timeout: float) -> Dict[str, Any]:
     """Compile a cell without the network, and count only that compile.
 
-    The first compile of a benchmark on a machine downloads its dependencies,
-    which cost 54% more instructions than the next one. A compile that does
-    not find a package in the cache fails, and then a compile with the
-    network, which does not count, fills the cache.
+    The first compile of a benchmark on a machine downloads its dependencies.
+    For ``snappy-roundtrip`` at ``-O1``, that compile cost 34% more than the
+    next one. A compile that does not find a package in the cache fails, and
+    then a compile with the network, which does not count, fills the cache.
     """
     command = list(cell.compile_command or [])
     offline = replace(cell, compile_command=[*command[:2], "--offline", *command[2:]])

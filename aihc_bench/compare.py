@@ -200,8 +200,10 @@ def _side_key(side: Side) -> str:
     if side.sha:
         return side.sha
     # Not ``hash``: it differs in each process, and each command then left
-    # another store and another set of artifacts on the disk.
-    return "worktree-" + hashlib.sha256(str(side.worktree).encode("utf-8")).hexdigest()[:8]
+    # another store and another set of artifacts on the disk. The key has the
+    # length of a commit, because the paths of the store and the artifacts
+    # contain it, and the compiler does more work for a longer path.
+    return hashlib.sha256(str(side.worktree).encode("utf-8")).hexdigest()[:40]
 
 
 def measure_interleaved(
