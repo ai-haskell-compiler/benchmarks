@@ -795,6 +795,9 @@ These measures keep the spread of the instruction counts small:
   cache of `aihc`, one more compile with the network fills the cache and does
   not count.
 - On Linux, each program runs at fixed addresses. macOS does not need this.
+- Before each compile that counts, the command reads the executable of the
+  compiler. macOS can remove a part of it from the file cache, and the page
+  faults then add up to 1.6% to the count.
 - Each side has a copy of its compiler and of its checkout. The paths of the
   two sides have the same length, because a program does more work for a
   longer path. If a length differs, the command stops with a message.
