@@ -225,6 +225,7 @@ class CompileTests(unittest.TestCase):
             (cell,) = cells
             label = cell.commit_sha[:4]
             compiles.append(label)
+            self.assertEqual(cell.compile_environment["AIHC_CACHE"], "off")
             cost = 1000 if label == "aaaa" else 900
             return [(cell, {"status": "compiled", "cpu_time_ns": cost, "instructions": cost if instructions else None, "artifact_bytes": 10})]
 

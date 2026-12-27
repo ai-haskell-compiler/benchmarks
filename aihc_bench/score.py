@@ -38,7 +38,7 @@ from __future__ import annotations
 import math
 import random
 import statistics
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from pathlib import Path
@@ -229,6 +229,16 @@ def run_interleaved(
     return results
 
 
+def without_build_cache(cell: Cell) -> Cell:
+    """The cell, with a compile that does not read or write AIHC's build cache.
+
+    The cache outlives the store that each compile starts from. With it, the
+    second compile of a cell took 0.7 s where the first took 3.7 s, and one
+    side could read what the other side wrote.
+    """
+    return replace(cell, compile_environment={**cell.compile_environment, "AIHC_CACHE": "off"})
+
+
 def baseline_is_complete(record: Optional[Dict[str, Any]]) -> bool:
     """Whether a stored side A can stand in for a new measurement.
 
@@ -293,7 +303,7 @@ def run_score(
         cells: List[Optional[List[Cell]]] = [None, None]
         for index in active:
             with enter_side(index):
-                cells[index] = build_side_cells(sides[index], config, platform_id, root, log)
+                cells[index] = [without_build_cache(cell) for cell in build_side_cells(sides[index], config, platform_id, root, log)]
         compiled, compile_samples = compile_interleaved(cells, config, root, compile_rounds, weights, enter_side, stored=stored, log=log)
         runs = run_interleaved(compiled, config, root, rounds, invoke=invoke, log=log)
     finally:
