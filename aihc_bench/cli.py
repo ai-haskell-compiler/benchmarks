@@ -110,11 +110,22 @@ def _dispatch(
             raise ValueError("give a second commit or --worktree PATH")
         if arguments.b is not None and arguments.worktree:
             raise ValueError("--worktree replaces the second commit; give one or the other")
-        if arguments.rounds < 1 or arguments.compile_rounds < 1:
+        if arguments.compiler and not arguments.worktree:
+            raise ValueError("--compiler needs --worktree, the checkout that the compiler comes from")
+        # Instruction counts repeat, so two samples show their spread and a
+        # stored baseline is as good as a new one. CPU time needs more
+        # samples, and both sides in the same minutes.
+        counted = not counters.probe().startswith("unavailable")
+        rounds = arguments.rounds or (2 if counted else 5)
+        compile_rounds = arguments.compile_rounds or (2 if counted else 3)
+        if rounds < 1 or compile_rounds < 1:
             raise ValueError("--rounds and --compile-rounds must be at least 1")
         cache = root / ".cache" / "compare"
         side_a = resolve_side(repository, arguments.a, cache)
-        side_b = worktree_side(Path(arguments.worktree)) if arguments.worktree else resolve_side(repository, arguments.b, cache)
+        if arguments.worktree:
+            side_b = worktree_side(Path(arguments.worktree), Path(arguments.compiler) if arguments.compiler else None)
+        else:
+            side_b = resolve_side(repository, arguments.b, cache)
         selected = select_score_configuration(config, benchmarks=arguments.bench, levels=arguments.level, backend=arguments.backend)
         report = run_score(
             config=selected,
@@ -122,14 +133,16 @@ def _dispatch(
             root=root,
             aihc_repository=repository,
             sides=(side_a, side_b),
-            rounds=arguments.rounds,
-            compile_rounds=arguments.compile_rounds,
+            rounds=rounds,
+            compile_rounds=compile_rounds,
             minimum_effect=arguments.minimum_effect / 100,
+            baselines=database if counted and not arguments.fresh_baseline else None,
+            experiments=experiments,
             log=lambda message: print(message, file=sys.stderr),
         )
         database.record_adhoc(report)
         if arguments.json:
-            print(json.dumps({key: report[key] for key in ("id", "created_at", "platform", "rounds", "compile_rounds", "sides", "score")}, indent=2))
+            print(json.dumps({key: report[key] for key in ("id", "created_at", "platform", "rounds", "compile_rounds", "stored_baseline_cells", "sides", "score")}, indent=2))
         else:
             print(format_score(report, markdown=arguments.markdown))
         return
@@ -587,8 +600,10 @@ def _parser() -> argparse.ArgumentParser:
     score.add_argument("--bench", action="append", default=[], metavar="ID", help="benchmark id; repeatable, default all")
     score.add_argument("--level", action="append", default=[], choices=list(LEVEL_WEIGHTS), help="optimization level; repeatable, default all")
     score.add_argument("--backend", choices=list(SCORE_BACKENDS), default="native")
-    score.add_argument("--rounds", type=int, default=5, help="interleaved A/B runs of each program")
-    score.add_argument("--compile-rounds", type=int, default=3, help="interleaved A/B compiles of each program, for a level that weighs the compile")
+    score.add_argument("--compiler", metavar="PATH", help="an aihc executable already built from the --worktree checkout; without it, Nix builds side B")
+    score.add_argument("--fresh-baseline", action="store_true", help="measure side A again and do not use or keep a stored baseline")
+    score.add_argument("--rounds", type=int, default=0, help="runs of each program by each side; default 2 with instruction counters, 5 without")
+    score.add_argument("--compile-rounds", type=int, default=0, help="compiles of each program by each side, for a level that weighs the compile; default 2 with instruction counters, 3 without")
     score.add_argument("--minimum-effect", type=float, default=MINIMUM_EFFECT * 100, metavar="PERCENT", help="smallest change of a score that gives a verdict")
     score.add_argument("--markdown", action="store_true", help="print Markdown tables")
     score.add_argument("--json", action="store_true", help="print the score as JSON")

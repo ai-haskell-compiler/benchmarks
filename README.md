@@ -773,14 +773,32 @@ prints the change of that score from A to B. Because the score is a product,
 the change needs no baseline without an optimizer, and the changes of two
 steps multiply to the change of both.
 
-It measures the way `compare` does, with three differences. The compiles are
-measured as well as the runs: every cell of a level that weighs the compile
-is compiled `--compile-rounds` times (three) by each side, the sides taking
+It measures the way `compare` does, with these differences. The compiles
+are measured as well as the runs: every cell of a level that weighs the
+compile is compiled `--compile-rounds` times by each side, the sides taking
 turns and swapping who goes first each round, and each compile starts from
 the prepared store like a published one. Costs are instruction counts when
 the machine has counters for every sample and CPU time otherwise; CPU time
 is much noisier, and the report says which one it used. Only the AIHC
 configurations of one backend take part (`--backend`, native by default).
+
+It is built to be run after every change to a pass, so it does no work it
+can avoid:
+
+- Instruction counts repeat from one day to the next, so a side A measured
+  with them is stored in `score_baselines`, keyed by its commit, the
+  platform, the benchmark's experiment id and the configuration. The next
+  `score` against the same commit measures side B only, and does not build
+  side A's compiler at all. `--fresh-baseline` measures it again. A machine
+  without counters never uses a stored baseline, since CPU time is only
+  comparable between runs made in the same minutes.
+- With counters each side compiles and runs every cell twice, which is
+  enough to see the spread; without them it takes three compiles and five
+  runs.
+- A level that gives the compile no weight compiles each cell once.
+- `--compiler PATH` takes an `aihc` already built from the `--worktree`
+  checkout, such as an incremental build, in place of a Nix build of side B.
+- `--level` and `--bench` narrow the run to the plan being worked on.
 
 The verdict of a level is `better` or `worse` only when the change is at
 least `--minimum-effect` (0.5%) and its bootstrap 95% interval excludes zero;

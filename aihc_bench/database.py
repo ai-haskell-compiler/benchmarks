@@ -51,6 +51,19 @@ CREATE TABLE IF NOT EXISTS adhoc_runs (
   b_label TEXT NOT NULL,
   report_json TEXT NOT NULL
 );
+
+-- What `score` measured for a reference commit, so that the next score
+-- against the same commit measures only the other side. Local, like
+-- adhoc_runs.
+CREATE TABLE IF NOT EXISTS score_baselines (
+  commit_sha TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  experiment_id TEXT NOT NULL,
+  configuration_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  record_json TEXT NOT NULL,
+  PRIMARY KEY (commit_sha, platform, experiment_id, configuration_id)
+);
 """
 
 MIGRATIONS = {
@@ -249,6 +262,23 @@ class Database:
                     report["sides"][1]["label"],
                     json.dumps(report, sort_keys=True, separators=(",", ":")),
                 ),
+            )
+
+    def score_baseline(self, commit_sha: str, platform_id: str, experiment_id: str, configuration_id: str) -> Optional[Dict[str, Any]]:
+        row = self.connection.execute(
+            "SELECT record_json FROM score_baselines WHERE commit_sha=? AND platform=? AND experiment_id=? AND configuration_id=?",
+            (commit_sha, platform_id, experiment_id, configuration_id),
+        ).fetchone()
+        return json.loads(row["record_json"]) if row else None
+
+    def record_score_baseline(
+        self, commit_sha: str, platform_id: str, experiment_id: str, configuration_id: str, created_at: str, record: Dict[str, Any]
+    ) -> None:
+        with self.connection:
+            self.connection.execute(
+                "INSERT OR REPLACE INTO score_baselines(commit_sha, platform, experiment_id, configuration_id, created_at, record_json) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (commit_sha, platform_id, experiment_id, configuration_id, created_at, json.dumps(record, sort_keys=True, separators=(",", ":"))),
             )
 
     def adhoc_runs(self) -> List[Dict[str, Any]]:

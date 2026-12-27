@@ -252,6 +252,7 @@ aihc-bench compare   <A> <B> [--worktree PATH] [--bench ID...] [--profile O0|O1|
                      [--config ID...] [--rounds N] [--markdown]
 aihc-bench score     <A> <B> [--worktree PATH] [--bench ID...] [--level O0|O1|O2|Os...]
                      [--backend native|llvm|wasm] [--rounds N] [--compile-rounds N]
+                     [--compiler PATH] [--fresh-baseline]
                      [--minimum-effect PERCENT] [--markdown] [--json]
 aihc-bench upload    [--dry-run]
 upload results through wrangler

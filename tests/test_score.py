@@ -7,14 +7,19 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from aihc_bench.compare import CompareError
-from aihc_bench.process import run_command_counted
+from functools import partial
+
+from aihc_bench.compare import CompareError, Side
+from aihc_bench.database import Database
+from aihc_bench.process import ProcessMeasurement, run_command_counted
 from aihc_bench.runner import build_cells, compile_cells
 from aihc_bench.score import (
     LEVEL_WEIGHTS,
     Weights,
+    baseline_is_complete,
     compile_interleaved,
     format_score,
+    run_score,
     score_report,
     select_score_configuration,
 )
@@ -183,7 +188,7 @@ class CompileTests(unittest.TestCase):
         self.assertEqual(entered, [0 if side == "a" else 1 for _, side in calls])
         self.assertEqual([len(side) for side in samples[("fib", "aihc-native-O0")]], [3, 3])
         self.assertEqual([len(side) for side in samples[("fib", "aihc-native-O2")]], [1, 1])
-        self.assertEqual([[outcome["status"] for _, outcome in side] for side in compiled], [["compiled", "compiled"]] * 2)
+        self.assertEqual([[outcome["status"] for _, outcome in side.values()] for side in compiled], [["compiled", "compiled"]] * 2)
 
     def test_a_cell_that_fails_to_compile_is_not_compiled_again(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -203,8 +208,98 @@ class CompileTests(unittest.TestCase):
 
         self.assertEqual(calls.count(("O0", "a")), 1)
         self.assertEqual(calls.count(("O0", "b")), 1)
-        self.assertEqual(compiled[1][0][1]["status"], "compile_failed")
+        self.assertEqual(compiled[1][("fib", "aihc-native-O0")][1]["status"], "compile_failed")
         self.assertEqual(samples[("fib", "aihc-native-O0")][1], [])
+
+    def _score(self, root, database, log, instructions=True, fresh=False):
+        """One whole score with fake compilers: B compiles 10% cheaper and runs 20% cheaper."""
+        selected = select_score_configuration(CONFIG, benchmarks=["fib"], levels=["O0", "O2"])
+        built, compiles, runs = [], [], []
+
+        def build_side_cells(side, config, platform_id, root_, log_):
+            built.append(side.label)
+            with patch.dict(os.environ, {"AIHC_BENCH_TOOLCHAINS": "/toolchains"}):
+                return build_cells(config, platform_id, {"sha": side.label * 10}, root / side.label, root_, {"fib": "compare"})
+
+        def compile_all(cells, root_, timeout, run=None):
+            (cell,) = cells
+            label = cell.commit_sha[:4]
+            compiles.append(label)
+            cost = 1000 if label == "aaaa" else 900
+            return [(cell, {"status": "compiled", "cpu_time_ns": cost, "instructions": cost if instructions else None, "artifact_bytes": 10})]
+
+        def invoke(command, cwd, timeout, environment_overrides=None, stats_file=None, stats_format=None):
+            label = "aaaa" if "aaaaaaaa" in command[0] else "bbbb"
+            runs.append(label)
+            cost = 1000 if label == "aaaa" else 800
+            return ProcessMeasurement(
+                command=[], wall_time_ns=cost, cpu_time_ns=cost, peak_rss_bytes=1, exit_code=0, stdout=b"ok\n", stderr=b"", timed_out=False,
+                instructions=cost if instructions else None,
+            )
+
+        sides = (Side("aaaa", "a" * 40, root / "aaaa", False), Side("bbbb", None, root / "bbbb", False))
+        with (
+            patch("aihc_bench.score.build_side_cells", side_effect=build_side_cells),
+            patch("aihc_bench.score.compile_cells", side_effect=AssertionError("the fake compiles")),
+            patch("aihc_bench.score.side_environment", return_value={}),
+            patch("aihc_bench.score.compile_interleaved", side_effect=partial(compile_interleaved, compile_all=compile_all)),
+        ):
+            report = run_score(
+                config=selected, platform_id="test-platform", root=root, aihc_repository=root, sides=sides, rounds=2, compile_rounds=2,
+                baselines=None if fresh else database, experiments={"fib": "fib-experiment"}, invoke=invoke, log=log.append,
+            )
+        return report, built, compiles, runs
+
+    def test_a_second_score_against_the_same_commit_measures_only_side_b(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "fib.hs").write_text("main = putStrLn \"ok\"\n")
+            database = Database(root / "state.sqlite3")
+            log = []
+            first, built, compiles, runs = self._score(root, database, log)
+            self.assertEqual(built, ["aaaa", "bbbb"])
+            self.assertEqual((compiles.count("aaaa"), runs.count("aaaa")), (3, 6))
+            self.assertEqual(first["stored_baseline_cells"], 0)
+
+            second, built, compiles, runs = self._score(root, database, log)
+            self.assertEqual(built, ["bbbb"])
+            self.assertEqual((compiles.count("aaaa"), runs.count("aaaa")), (0, 0))
+            self.assertEqual((compiles.count("bbbb"), runs.count("bbbb")), (3, 6))
+            self.assertEqual(second["stored_baseline_cells"], 2)
+            self.assertEqual(second["score"], first["score"])
+            self.assertIn("2 of 2 cells come from the stored baseline", format_score(second))
+            levels = {level["level"]: level for level in second["score"]["levels"]}
+            self.assertAlmostEqual(levels["O0"]["change"], 0.9 * 0.8 ** 0.25 - 1, places=6)
+            self.assertAlmostEqual(levels["O2"]["change"], -0.2, places=6)
+
+            # Another experiment id means another benchmark source: no reuse.
+            with patch.object(database, "score_baseline", wraps=lambda *key: None):
+                _, built, _, _ = self._score(root, database, log)
+            self.assertEqual(built, ["aaaa", "bbbb"])
+            # --fresh-baseline gives no database.
+            _, built, _, _ = self._score(root, database, log, fresh=True)
+            self.assertEqual(built, ["aaaa", "bbbb"])
+            database.close()
+
+    def test_a_side_a_without_instruction_counts_is_not_stored(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "fib.hs").write_text("main = putStrLn \"ok\"\n")
+            database = Database(root / "state.sqlite3")
+            log = []
+            first, _, _, _ = self._score(root, database, log, instructions=False)
+            self.assertEqual(first["score"]["run_metric"], "cpu_time")
+            _, built, _, _ = self._score(root, database, log, instructions=False)
+            self.assertEqual(built, ["aaaa", "bbbb"])
+            database.close()
+
+    def test_baseline_is_complete_needs_an_instruction_count_in_every_sample(self):
+        good = {"status": "ok", "compile_samples": [{"instructions": 5}], "samples": [{"instructions": 7}, {"instructions": 8}]}
+        self.assertTrue(baseline_is_complete(good))
+        self.assertFalse(baseline_is_complete(None))
+        self.assertFalse(baseline_is_complete(dict(good, status="run_failed")))
+        self.assertFalse(baseline_is_complete(dict(good, samples=[{"instructions": 7}, {"instructions": None}])))
+        self.assertFalse(baseline_is_complete(dict(good, compile_samples=[])))
 
     def test_compile_cells_records_what_a_counted_compile_cost(self):
         with tempfile.TemporaryDirectory() as directory:

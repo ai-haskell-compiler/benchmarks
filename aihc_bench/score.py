@@ -22,9 +22,13 @@ The cost of a compile and of a run is the instruction count when the machine
 has counters for all samples, and the CPU time otherwise. CPU time has much
 more noise, so the report names the metric that it used.
 
-The compiles of the two sides alternate, cell by cell, and so do the runs
-(``compare.measure_interleaved``). A bootstrap over the samples gives an
-interval on the change. The verdict of a level is ``better`` or ``worse``
+The compiles of the two sides alternate, cell by cell, and so do the runs.
+A bootstrap over the samples gives an interval on the change.
+
+Instruction counts are the same on a later day, so a side A that was
+measured with them is stored (``score_baselines``). The next score against
+the same commit measures side B only, and does not build the compiler of
+side A. The verdict of a level is ``better`` or ``worse``
 only when the interval excludes zero and the change is at least the minimum
 effect. In all other cases the verdict is ``no difference``.
 """
@@ -39,8 +43,9 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 
 from pathlib import Path
 
-from .compare import CompareError, Side, build_side_cells, measure_interleaved, side_environment
+from .compare import CompareError, Side, applied_environment, build_side_cells, side_environment
 from .git_history import create_worktree, remove_worktree
+from .measurement import _sample_record, run_status
 from .process import ProcessMeasurement, run_command_counted, run_measured
 from .runner import Cell, compile_cells
 from .schema import new_run_id, utc_now
@@ -114,38 +119,45 @@ def select_score_configuration(
     return selected
 
 
+Key = Tuple[str, str]
+
+
 def compile_interleaved(
-    sides: Sequence[Sequence[Cell]],
+    sides: Sequence[Optional[Sequence[Cell]]],
     config: Dict[str, Any],
     root: Path,
     rounds: int,
     weights: Dict[str, Weights],
     enter_side: Callable[[int], Any],
+    stored: Iterable[Key] = (),
     compile_all: Callable[..., List[Tuple[Cell, Dict[str, Any]]]] = compile_cells,
     log: Callable[[str], None] = print,
-) -> Tuple[List[List[Tuple[Cell, Dict[str, Any]]]], Dict[Tuple[str, str], List[List[Dict[str, Any]]]]]:
-    """Compile every cell of both sides ``rounds`` times, one side after the other for each cell.
+) -> Tuple[List[Dict[Key, Tuple[Cell, Dict[str, Any]]]], Dict[Key, List[List[Dict[str, Any]]]]]:
+    """Compile every cell ``rounds`` times, one side after the other for each cell.
 
     The side that goes first changes with each round. A cell of a level that
     gives the compile no weight is compiled one time only, because only its
-    artifact is of use. Returns, for each side, the cells with the outcome of
-    their last compile (the form ``measure_interleaved`` takes), and for each
-    cell the compile samples of each side.
+    artifact is of use. Side A does not compile a cell in ``stored``: a
+    baseline has its numbers. Returns, for each side, the cells it compiled
+    with the outcome of their last compile, and for each cell the compile
+    samples of each side.
     """
     timeout = float(config["measurement"]["compile_timeout_seconds"])
-    keyed = [{(cell.benchmark["id"], cell.configuration["id"]): cell for cell in cells} for cells in sides]
-    keys = sorted(set(keyed[0]) & set(keyed[1]))
-    last: List[Dict[Tuple[str, str], Dict[str, Any]]] = [{}, {}]
-    samples: Dict[Tuple[str, str], List[List[Dict[str, Any]]]] = {key: [[], []] for key in keys}
+    keyed = [{(cell.benchmark["id"], cell.configuration["id"]): cell for cell in cells or ()} for cells in sides]
+    stored = set(stored)
+    keys = sorted(key for key in keyed[1] if key in keyed[0] or key in stored)
+    last: List[Dict[Key, Dict[str, Any]]] = [{}, {}]
+    samples: Dict[Key, List[List[Dict[str, Any]]]] = {key: [[], []] for key in keys}
     for round_number in range(rounds):
         for key in keys:
-            level = keyed[0][key].configuration["optimization"]
+            level = keyed[1][key].configuration["optimization"]
             if round_number > 0 and weights[level].compile == 0:
                 continue
-            if any(last[index].get(key, {}).get("status", "compiled") != "compiled" for index in range(2)):
+            if any(outcomes.get(key, {}).get("status", "compiled") != "compiled" for outcomes in last):
                 # A compile that failed fails again. The cell has no verdict.
                 continue
-            for index in ((0, 1) if round_number % 2 == 0 else (1, 0)):
+            order = [index for index in ((0, 1) if round_number % 2 == 0 else (1, 0)) if not (index == 0 and key in stored)]
+            for index in order:
                 with enter_side(index):
                     ((_, outcome),) = compile_all([keyed[index][key]], root, timeout, run=run_command_counted)
                 last[index][key] = outcome
@@ -159,8 +171,74 @@ def compile_interleaved(
                         }
                     )
         log(f"compile round {round_number + 1}/{rounds} complete")
-    compiled = [[(keyed[index][key], last[index][key]) for key in keys] for index in range(2)]
+    compiled = [{key: (keyed[index][key], last[index][key]) for key in keys if key in last[index]} for index in range(2)]
     return compiled, samples
+
+
+def run_interleaved(
+    compiled: Sequence[Dict[Key, Tuple[Cell, Dict[str, Any]]]],
+    config: Dict[str, Any],
+    root: Path,
+    rounds: int,
+    invoke: Callable[..., ProcessMeasurement] = run_measured,
+    log: Callable[[str], None] = print,
+) -> Dict[Key, List[Optional[Dict[str, Any]]]]:
+    """Run every compiled cell ``rounds`` times, the sides in turn for each cell.
+
+    Returns for each cell and side a status and the samples, or ``None`` for
+    a side that did not compile the cell here. As in
+    ``compare.measure_interleaved``, one more round goes first and its samples
+    do not count. A cell runs only when each side that compiled it has an
+    artifact.
+    """
+    default_timeout = float(config["measurement"]["process_timeout_seconds"])
+    keys = sorted(set(compiled[0]) | set(compiled[1]))
+    results: Dict[Key, List[Optional[Dict[str, Any]]]] = {}
+    for key in keys:
+        results[key] = [
+            None
+            if key not in side
+            else {"status": "ok" if side[key][1]["status"] == "compiled" else side[key][1].get("reason", side[key][1]["status"]), "samples": []}
+            for side in compiled
+        ]
+    runnable = [key for key in keys if all(side is None or side["status"] == "ok" for side in results[key])]
+    for round_number in range(-1, rounds):
+        for key in runnable:
+            for index in range(2):
+                side = results[key][index]
+                if side is None or side["status"] != "ok":
+                    continue
+                cell, _ = compiled[index][key]
+                if cell.output_file is not None:
+                    cell.output_file.clear()
+                sample = invoke(
+                    cell.run_command or [],
+                    cell.run_cwd or root,
+                    float(cell.benchmark.get("process_timeout_seconds", default_timeout)),
+                    environment_overrides=cell.run_environment,
+                    stats_file=cell.stats_file,
+                    stats_format=cell.stats_format,
+                )
+                status = run_status(sample, cell.benchmark["expected_stdout"].encode("utf-8"), cell.output_file)
+                if status:
+                    side["status"] = status
+                    side["stderr"] = sample.stderr[-2000:].decode("utf-8", errors="replace")
+                elif round_number >= 0:
+                    side["samples"].append(_sample_record(sample))
+        log("warm-up complete" if round_number < 0 else f"round {round_number + 1}/{rounds} complete")
+    return results
+
+
+def baseline_is_complete(record: Optional[Dict[str, Any]]) -> bool:
+    """Whether a stored side A can stand in for a new measurement.
+
+    Only instruction counts are the same on a later day. A record with a
+    sample that has none is not used.
+    """
+    if not record or record.get("status") != "ok":
+        return False
+    lists = (record.get("compile_samples"), record.get("samples"))
+    return all(samples and all(sample.get("instructions") for sample in samples) for samples in lists)
 
 
 def run_score(
@@ -174,39 +252,77 @@ def run_score(
     compile_rounds: int,
     weights: Dict[str, Weights] = LEVEL_WEIGHTS,
     minimum_effect: float = MINIMUM_EFFECT,
+    baselines: Optional[Any] = None,
+    experiments: Optional[Dict[str, str]] = None,
     invoke: Callable[..., ProcessMeasurement] = run_measured,
     log: Callable[[str], None] = print,
 ) -> Dict[str, Any]:
-    """Build both compilers, measure the compiles and the runs, and score each level."""
+    """Build the compilers, measure the compiles and the runs, and score each level.
+
+    ``baselines`` is a ``Database``, or ``None`` to measure side A again and
+    keep nothing. With it, a cell of side A that an earlier score of the same
+    commit measured with instruction counts is not measured again, and side A
+    is not built at all when no cell is left. ``experiments`` gives the
+    experiment id of each benchmark, which says what a stored cell measured.
+    """
+    experiments = experiments or {}
+    keys = [(benchmark["id"], configuration["id"]) for benchmark in config["benchmarks"] for configuration in config["configurations"]]
+    levels = {configuration["id"]: configuration["optimization"] for configuration in config["configurations"]}
+    stored: Dict[Key, Dict[str, Any]] = {}
+    if baselines is not None and sides[0].sha:
+        for key in keys:
+            if key[0] in experiments:
+                record = baselines.score_baseline(sides[0].sha, platform_id, experiments[key[0]], key[1])
+                if baseline_is_complete(record):
+                    stored[key] = record
+    build_a = any(key not in stored for key in keys)
+    if stored:
+        log(f"[{sides[0].label}] {len(stored)} of {len(keys)} cells come from the stored baseline")
+    active = [index for index in range(2) if index == 1 or build_a]
     try:
-        for side in sides:
-            if side.owned and side.sha:
-                create_worktree(aihc_repository, side.worktree, side.sha)
+        for index in active:
+            if sides[index].owned and sides[index].sha:
+                create_worktree(aihc_repository, sides[index].worktree, sides[index].sha)
+
+        # One time for each side: this can fetch a sysroot and build a linker.
+        environments = {index: side_environment(sides[index], config, root, aihc_repository) for index in active}
 
         def enter_side(index: int) -> Any:
-            return side_environment(sides[index], config, root, aihc_repository)
+            return applied_environment(environments[index])
 
-        cells = []
-        for index, side in enumerate(sides):
+        cells: List[Optional[List[Cell]]] = [None, None]
+        for index in active:
             with enter_side(index):
-                cells.append(build_side_cells(side, config, platform_id, root, log))
-        compiled, compile_samples = compile_interleaved(cells, config, root, compile_rounds, weights, enter_side, log=log)
-        results = measure_interleaved((compiled[0], compiled[1]), config, root, rounds, invoke=invoke, log=log)
+                cells[index] = build_side_cells(sides[index], config, platform_id, root, log)
+        compiled, compile_samples = compile_interleaved(cells, config, root, compile_rounds, weights, enter_side, stored=stored, log=log)
+        runs = run_interleaved(compiled, config, root, rounds, invoke=invoke, log=log)
     finally:
-        for side in sides:
-            if side.owned:
-                remove_worktree(aihc_repository, side.worktree)
-    for entry in results:
-        key = (entry["benchmark"], entry["configuration"])
+        for index in active:
+            if sides[index].owned:
+                remove_worktree(aihc_repository, sides[index].worktree)
+
+    created_at = utc_now()
+    results = []
+    for key in sorted(runs):
+        entry: Dict[str, Any] = {"benchmark": key[0], "configuration": key[1], "optimization": levels[key[1]], "sides": []}
         for index in range(2):
-            entry["sides"][index]["compile_samples"] = compile_samples[key][index]
+            side = runs[key][index]
+            if side is None:
+                entry["sides"].append(dict(stored[key], stored=True))
+                continue
+            side["compile_samples"] = compile_samples[key][index]
+            entry["sides"].append(side)
+            if index == 0 and baselines is not None and sides[0].sha and key[0] in experiments and baseline_is_complete(side):
+                baselines.record_score_baseline(sides[0].sha, platform_id, experiments[key[0]], key[1], created_at, side)
+        results.append(entry)
     report = {
         "id": new_run_id(),
-        "created_at": utc_now(),
+        "created_at": created_at,
         "kind": "score",
         "platform": platform_id,
         "rounds": rounds,
         "compile_rounds": compile_rounds,
+        "stored_baseline_cells": len(stored),
         "sides": [{"label": side.label, "sha": side.sha, "worktree": str(side.worktree)} for side in sides],
         "results": results,
     }
@@ -386,6 +502,8 @@ def format_score(report: Dict[str, Any], markdown: bool = False) -> str:
         f"Compile cost: {score['compile_metric'] or 'not measured'}, {report['compile_rounds']} rounds. "
         f"Run cost: {score['run_metric'] or 'not measured'}, {report['rounds']} rounds. Size: stripped artifact.",
     ]
+    if report.get("stored_baseline_cells"):
+        lines.append(f"Side A: {report['stored_baseline_cells']} of {len(report['results'])} cells come from the stored baseline of an earlier run.")
     if "cpu_time" in (score["compile_metric"], score["run_metric"]):
         lines.append("This machine gave no instruction counts. CPU time has more noise, so small changes get no verdict.")
     lines.append(f"A verdict needs a change of at least {score['minimum_effect'] * 100:g}% and a 95% interval that excludes zero.")
