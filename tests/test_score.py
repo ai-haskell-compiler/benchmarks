@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,7 +13,7 @@ from functools import partial
 from aihc_bench.compare import CompareError, Side
 from aihc_bench.database import Database
 from aihc_bench.process import ProcessMeasurement, run_command_counted
-from aihc_bench.runner import build_cells, compile_cells
+from aihc_bench.runner import build_cells, compile_cells, with_own_store
 from aihc_bench.score import (
     LEVEL_WEIGHTS,
     MEASUREMENT_METHOD,
@@ -255,6 +256,29 @@ class CompileTests(unittest.TestCase):
         self.assertEqual(calls.count(("O0", "b")), 2)
         self.assertEqual(compiled[1][("fib", "aihc-native-O0")][1]["status"], "compile_failed")
         self.assertEqual(samples[("fib", "aihc-native-O0")][1], [])
+
+    def test_compiles_at_the_same_time_each_start_from_the_prepared_store(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            selected, sides = self._cells(root)
+            # A compiler that shows its store, installs a dependency, and fails.
+            script = root / "compiler.sh"
+            script.write_text('for store; do :; done; ls "$store" >&2; touch "$store/dependency"; exit 1\n')
+            prepared = root / "store"
+            prepared.mkdir()
+            (prepared / "aihc-base").write_text("core")
+            isolated = [
+                [
+                    with_own_store(replace(cell, compile_command=["/bin/sh", str(script), str(prepared)], compile_cwd=root), prepared, root / "cells" / f"{index}-{cell.configuration['id']}")
+                    for cell in cells
+                ]
+                for index, cells in enumerate(sides)
+            ]
+            compiled, _ = compile_interleaved(isolated, selected, root, 1, LEVEL_WEIGHTS, lambda _: contextlib.nullcontext(), jobs=3, log=lambda _: None)
+            left = list((root / "cells").iterdir()), sorted(path.name for path in prepared.iterdir())
+
+        self.assertEqual([outcome["stderr"] for side in compiled for _, outcome in side.values()], ["aihc-base\n"] * 4)
+        self.assertEqual(left, ([], ["aihc-base"]))
 
     def test_only_a_compile_without_the_network_counts(self):
         with tempfile.TemporaryDirectory() as directory:

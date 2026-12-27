@@ -27,7 +27,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tupl
 from .git_history import GitError, create_worktree, remove_worktree
 from .measurement import INVOCATION_METRICS, _sample_record, run_status
 from .process import ProcessMeasurement, run_measured
-from .runner import Cell, build_cells, compile_cells, compiler_root, _archive_store, _prepare_aihc_store
+from .runner import Cell, build_cells, compile_cells, compiler_root, _archive_store, _prepare_aihc_store, with_own_store
 from .toolchain import CompilerDoesNotBuild, build_compiler
 from .schema import new_run_id, utc_now
 from .wasm_sysroot import wasm_environment_for_commit
@@ -168,7 +168,8 @@ def build_side_cells(
 
     With ``isolated``, the cells use copies of the compiler and of a checkout
     that this command did not make. The paths of the two sides then have the
-    same length, and an edit during the measurement has no effect.
+    same length, and an edit during the measurement has no effect. Each cell
+    also has its own copy of the store, so several can compile at one time.
     """
     timeout = float(config["setup_timeout_seconds"])
     if side.compiler is not None:
@@ -188,14 +189,14 @@ def build_side_cells(
     store = root / ".cache" / "compare-stores" / _side_key(side)
     # A store that an earlier comparison left has the dependencies of its
     # benchmarks. Each compile must build them, so the store starts empty and
-    # each compile starts from the archive of the prepared store.
+    # each compile starts from the prepared store.
     shutil.rmtree(store, ignore_errors=True)
     setup_errors = _prepare_aihc_store(config, platform_id, checkout, root, store, timeout, compiler=program)
     for target, detail in setup_errors.items():
         log(f"[{side.label}] runtime for {target} unavailable: {detail.splitlines()[0]}")
-    archive = _archive_store(store)
+    archive = None if isolated else _archive_store(store)
     log(f"[{side.label}] the store is ready")
-    return build_cells(
+    cells = build_cells(
         config,
         platform_id,
         {"sha": _side_key(side)},
@@ -207,6 +208,10 @@ def build_side_cells(
         store_archive=archive,
         compiler=program,
     )
+    if isolated:
+        copies = store.with_name(f"{store.name}-cells")
+        cells = [with_own_store(cell, store, copies / f"{cell.benchmark['id']}-{cell.configuration['id']}") for cell in cells]
+    return cells
 
 
 def copy_of_compiler(program: Path, directory: Path) -> Path:

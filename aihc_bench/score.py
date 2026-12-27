@@ -41,12 +41,15 @@ effect. In all other cases the verdict is ``no difference``.
 from __future__ import annotations
 
 import math
+import multiprocessing
+import os
 import random
+import shutil
 import statistics
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
-
 from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from .compare import CompareError, Side, applied_environment, build_side_cells, side_environment
 from .git_history import create_worktree, remove_worktree
@@ -65,8 +68,9 @@ MINIMUM_EFFECT = 0.005
 #: method has different costs for the same compiler, so it is not used. Add
 #: one when a change moves the costs. Version 1 had no number: it compiled
 #: with ``-N``, it ran the programs at random addresses, and only the first
-#: compile of a cell built the dependencies.
-MEASUREMENT_METHOD = 2
+#: compile of a cell built the dependencies. Version 2 gave all cells of a
+#: side one store, and other programs ran between the runs of a cell.
+MEASUREMENT_METHOD = 3
 
 
 @dataclass(frozen=True)
@@ -102,7 +106,20 @@ ESTIMATES: Dict[str, Callable[[Sequence[float]], float]] = {"instructions": stat
 #: in the cache.
 FILE_READING_PACKAGES = ("aihc-cpp-stackage", "aihc-parser-stackage")
 
+#: The benchmarks of ``score --quick``: cheap ones with little noise.
+QUICK_BENCHMARKS = ("rsa-verify-v1", "sha-digest-v2", "pubgrub-solve-v1", "fgl-queries-v1")
+
 SCORE_BACKENDS = ("native", "llvm", "wasm")
+
+
+def default_jobs() -> int:
+    """How many measured compiles can go at the same time on this machine.
+
+    Each has one runtime thread, but it also starts a C compiler and a linker.
+    Its heap limit is 4 GiB.
+    """
+    memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    return max(1, min((os.cpu_count() or 2) // 2, memory // (6 << 30)))
 
 
 def select_score_configuration(
@@ -155,6 +172,34 @@ Key = Tuple[str, str]
 Term = Tuple[float, Callable[[Sequence[float]], float], List[float], List[float]]
 
 
+#: The task of the worker processes of ``each``. A worker is a fork, so it
+#: has the closure without a pickle of it.
+_task: Optional[Callable[[Any], Any]] = None
+
+
+def _call_task(item: Any) -> Any:
+    assert _task is not None
+    return _task(item)
+
+
+def each(task: Callable[[Any], Any], items: Sequence[Any], jobs: int) -> Iterator[Any]:
+    """``map``, in ``jobs`` worker processes.
+
+    They are processes and not threads because ``run_measured`` ends a
+    command that is too slow with an alarm signal, which needs a main thread.
+    """
+    global _task
+    if jobs <= 1:
+        yield from map(task, items)
+        return
+    _task = task
+    try:
+        with ProcessPoolExecutor(jobs, mp_context=multiprocessing.get_context("fork")) as pool:
+            yield from pool.map(_call_task, items)
+    finally:
+        _task = None
+
+
 def compile_interleaved(
     sides: Sequence[Optional[Sequence[Cell]]],
     config: Dict[str, Any],
@@ -162,7 +207,8 @@ def compile_interleaved(
     rounds: int,
     weights: Dict[str, Weights],
     enter_side: Callable[[int], Any],
-    stored: Iterable[Key] = (),
+    stored: Optional[Dict[Key, Dict[str, Any]]] = None,
+    jobs: int = 1,
     compile_all: Callable[..., List[Tuple[Cell, Dict[str, Any]]]] = compile_cells,
     log: Callable[[str], None] = print,
 ) -> Tuple[List[Dict[Key, Tuple[Cell, Dict[str, Any]]]], Dict[Key, List[List[Dict[str, Any]]]]]:
@@ -170,40 +216,50 @@ def compile_interleaved(
 
     The side that goes first changes with each round. A cell of a level that
     gives the compile no weight is compiled one time only, because only its
-    artifact is of use. Side A does not compile a cell in ``stored``: a
-    baseline has its numbers. Returns, for each side, the cells it compiled
+    artifact is of use. Up to ``jobs`` compiles of one round go at the same
+    time, and then each cell needs its own store (``with_own_store``). Side A
+    does not compile a cell in ``stored``: a baseline has its numbers. Returns, for each side, the cells it compiled
     with the outcome of their last compile, and for each cell the compile
     samples of each side.
     """
     timeout = float(config["measurement"]["compile_timeout_seconds"])
     keyed = [{(cell.benchmark["id"], cell.configuration["id"]): cell for cell in cells or ()} for cells in sides]
-    stored = set(stored)
+    stored = stored or {}
     keys = sorted(key for key in keyed[1] if key in keyed[0] or key in stored)
     last: List[Dict[Key, Dict[str, Any]]] = [{}, {}]
     samples: Dict[Key, List[List[Dict[str, Any]]]] = {key: [[], []] for key in keys}
+
+    def expected_time(key: Key) -> int:
+        return max((sample.get("wall_time_ns") or 0 for sample in stored.get(key, {}).get("compile_samples") or ()), default=0)
+
+    def compile_one(item: Tuple[Key, int]) -> Dict[str, Any]:
+        key, index = item
+        cell = keyed[index][key]
+        try:
+            with enter_side(index):
+                return compile_offline(compile_all, cell, root, timeout)
+        finally:
+            if cell.store_copy:
+                shutil.rmtree(cell.store_copy[1], ignore_errors=True)
+
+    # The longest compiles go first when a baseline says which ones they are,
+    # so no long one starts when the others are complete.
+    ordered = sorted(keys, key=lambda key: (-expected_time(key), key))
     for round_number in range(rounds):
-        for key in keys:
-            level = keyed[1][key].configuration["optimization"]
-            if round_number > 0 and weights[level].compile == 0:
-                continue
-            if any(outcomes.get(key, {}).get("status", "compiled") != "compiled" for outcomes in last):
-                # A compile that failed fails again. The cell has no verdict.
-                continue
-            order = [index for index in ((0, 1) if round_number % 2 == 0 else (1, 0)) if not (index == 0 and key in stored)]
-            for index in order:
-                with enter_side(index):
-                    outcome = compile_offline(compile_all, keyed[index][key], root, timeout)
-                last[index][key] = outcome
-                if outcome["status"] == "compiled":
-                    samples[key][index].append(
-                        {
-                            "wall_time_ns": outcome.get("wall_time_ns"),
-                            "cpu_time_ns": outcome.get("cpu_time_ns"),
-                            "instructions": outcome.get("instructions"),
-                            "artifact_bytes": outcome.get("artifact_bytes"),
-                        }
-                    )
-        log(f"compile round {round_number + 1}/{rounds} complete")
+        items = [
+            (key, index)
+            for key in ordered
+            if (round_number == 0 or weights[keyed[1][key].configuration["optimization"]].compile > 0)
+            # A compile that failed fails again. The cell has no verdict.
+            and all(outcomes.get(key, {}).get("status", "compiled") == "compiled" for outcomes in last)
+            for index in ((0, 1) if round_number % 2 == 0 else (1, 0))
+            if not (index == 0 and key in stored)
+        ]
+        for count, ((key, index), outcome) in enumerate(zip(items, each(compile_one, items, jobs)), 1):
+            last[index][key] = outcome
+            if outcome["status"] == "compiled":
+                samples[key][index].append({name: outcome.get(name) for name in ("wall_time_ns", "cpu_time_ns", "instructions", "artifact_bytes")})
+            log(f"compile round {round_number + 1}/{rounds}, {count}/{len(items)}: {key[0]} {key[1]} side {'AB'[index]} {outcome['status']}")
     compiled = [{key: (keyed[index][key], last[index][key]) for key in keys if key in last[index]} for index in range(2)]
     return compiled, samples
 
@@ -221,8 +277,10 @@ def run_interleaved(
     Returns for each cell and side a status and the samples, or ``None`` for
     a side that did not compile the cell here. As in
     ``compare.measure_interleaved``, one more round goes first and its samples
-    do not count. A cell runs only when each side that compiled it has an
-    artifact.
+    do not count. The rounds of one cell follow each other, with no other cell
+    between them, so the files that a program reads stay in the cache of the
+    kernel. The counts of macOS include the kernel. A cell runs only when each
+    side that compiled it has an artifact.
     """
     default_timeout = float(config["measurement"]["process_timeout_seconds"])
     keys = sorted(set(compiled[0]) | set(compiled[1]))
@@ -235,8 +293,8 @@ def run_interleaved(
             for side in compiled
         ]
     runnable = [key for key in keys if all(side is None or side["status"] == "ok" for side in results[key])]
-    for round_number in range(-1, rounds):
-        for key in runnable:
+    for key in runnable:
+        for round_number in range(-1, rounds):
             for index in range(2):
                 side = results[key][index]
                 if side is None or side["status"] != "ok":
@@ -258,7 +316,7 @@ def run_interleaved(
                     side["stderr"] = sample.stderr[-2000:].decode("utf-8", errors="replace")
                 elif round_number >= 0:
                     side["samples"].append(_sample_record(sample))
-        log("warm-up complete" if round_number < 0 else f"round {round_number + 1}/{rounds} complete")
+        log(f"runs of {key[0]} {key[1]} complete")
     return results
 
 
@@ -364,6 +422,7 @@ def run_score(
     sides: Tuple[Side, Side],
     rounds: int,
     compile_rounds: int,
+    jobs: int = 1,
     weights: Dict[str, Weights] = LEVEL_WEIGHTS,
     minimum_effect: float = MINIMUM_EFFECT,
     baselines: Optional[Any] = None,
@@ -416,7 +475,7 @@ def run_score(
             a = stored[key]["path_lengths"] if key in stored else lengths[0].get(key)
             if a is not None:
                 require_equal_path_lengths(key, a, b)
-        compiled, compile_samples = compile_interleaved(cells, config, root, compile_rounds, weights, enter_side, stored=stored, log=log)
+        compiled, compile_samples = compile_interleaved(cells, config, root, compile_rounds, weights, enter_side, stored=stored, jobs=jobs, log=log)
         runs = run_interleaved(compiled, config, root, rounds, invoke=invoke, log=log)
     finally:
         for index in active:
@@ -446,6 +505,7 @@ def run_score(
         "platform": platform_id,
         "rounds": rounds,
         "compile_rounds": compile_rounds,
+        "jobs": jobs,
         "stored_baseline_cells": len(stored),
         "left_out": config.get("left_out", []),
         "sides": [{"label": side.label, "sha": side.sha, "worktree": str(side.worktree)} for side in sides],
