@@ -190,7 +190,13 @@ def build_side_cells(
     # benchmarks. Each compile must build them, so the store starts empty and
     # each compile starts from the archive of the prepared store.
     shutil.rmtree(store, ignore_errors=True)
-    setup_errors = _prepare_aihc_store(config, platform_id, checkout, root, store, timeout, compiler=program)
+    # The score compares the cost of the compiles. If the store does not have a
+    # core library, each compile of this side builds it, and the score is wrong.
+    missing: List[str] = []
+    options: Dict[str, Any] = {"missing": missing} if isolated else {}
+    setup_errors = _prepare_aihc_store(config, platform_id, checkout, root, store, timeout, compiler=program, **options)
+    if missing:
+        raise CompareError(f"[{side.label}] the store does not have all core libraries, thus the score would be wrong:\n" + "\n".join(missing))
     for target, detail in setup_errors.items():
         log(f"[{side.label}] runtime for {target} unavailable: {detail.splitlines()[0]}")
     archive = _archive_store(store)
