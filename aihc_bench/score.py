@@ -586,7 +586,10 @@ def _score_level(
     lower = resampled[int((1 - CONFIDENCE) / 2 * (len(resampled) - 1))]
     upper = resampled[int((1 + CONFIDENCE) / 2 * (len(resampled) - 1))]
     result["change"] = math.exp(change) - 1
-    result["interval"] = (math.exp(lower) - 1, math.exp(upper) - 1)
+    # One sample has no spread, so an interval over it would say that the
+    # change is exact. Only the minimum effect decides the verdict then.
+    if any(len(a) > 1 or len(b) > 1 for terms in parts for _, _, a, b in terms):
+        result["interval"] = (math.exp(lower) - 1, math.exp(upper) - 1)
     if upper < 0 and result["change"] <= -minimum_effect:
         result["verdict"] = "better"
     elif lower > 0 and result["change"] >= minimum_effect:
@@ -642,7 +645,7 @@ def format_score(report: Dict[str, Any], markdown: bool = False) -> str:
         lines.append(f"Left out on macOS, because the counts include the kernel: {', '.join(report['left_out'])}.")
     if "cpu_time" in (score["compile_metric"], score["run_metric"]):
         lines.append("This machine gave no instruction counts. CPU time has more noise, so small changes get no verdict.")
-    lines.append(f"A verdict needs a change of at least {score['minimum_effect'] * 100:g}% and a 95% interval that excludes zero.")
+    lines.append(f"A verdict needs a change of at least {score['minimum_effect'] * 100:g}% and a 95% interval that excludes zero. One sample has no interval.")
     lines.append("")
     if markdown:
         lines.append("| Level | Weights | Benchmarks | Compile | Run | Size | Allocated | Score | 95% interval | Verdict for B |")

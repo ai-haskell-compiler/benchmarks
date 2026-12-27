@@ -109,6 +109,14 @@ class ScoreTests(unittest.TestCase):
         results = [entry("fib", "O2", side(1, 1000000, 1), side(1, 994900, 1))]
         self.assertEqual(score_report(results)["levels"][0]["verdict"], "better")
 
+    def test_one_sample_has_no_interval_and_the_minimum_effect_decides(self):
+        def once(cost):
+            return {"status": "ok", "compile_samples": [{"artifact_bytes": 1}], "samples": [{"instructions": cost}]}
+
+        for cost, verdict in ((990, "better"), (996, "no difference"), (1010, "worse")):
+            (level,) = score_report([entry("fib", "O2", once(1000), once(cost))])["levels"]
+            self.assertEqual((level["interval"], level["verdict"]), (None, verdict))
+
     def test_a_change_inside_the_noise_gets_no_verdict(self):
         a = {"status": "ok", "compile_samples": [{"artifact_bytes": 1}], "samples": [{"instructions": value} for value in (100, 140, 90, 120, 105)]}
         b = {"status": "ok", "compile_samples": [{"artifact_bytes": 1}], "samples": [{"instructions": value} for value in (95, 135, 88, 99, 125)]}
