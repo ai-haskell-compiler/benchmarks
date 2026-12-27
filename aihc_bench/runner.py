@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from . import progress
 from .config import CORE_PACKAGE, ConfigError, expand_command
@@ -903,7 +903,12 @@ def _with_profile(run_command: List[str], configuration: Dict[str, Any]) -> List
 AIHC_RTS_OPTIONS = ["+RTS", "-N", "-RTS"]
 
 
-def compile_cells(cells: Iterable[Cell], root: Path, default_timeout_seconds: float) -> List[Tuple[Cell, Dict[str, Any]]]:
+def compile_cells(
+    cells: Iterable[Cell],
+    root: Path,
+    default_timeout_seconds: float,
+    run: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+) -> List[Tuple[Cell, Dict[str, Any]]]:
     """Compile every cell, one at a time.
 
     Compile time is a published metric, so compilation is as timing-sensitive
@@ -912,6 +917,10 @@ def compile_cells(cells: Iterable[Cell], root: Path, default_timeout_seconds: fl
     happened to be running -- with ``-N`` giving each of them every core, a
     32-core machine defaulted to 32 compilers claiming 32 cores each. The
     compiler still uses the whole machine; only one does at a time.
+
+    ``run`` runs the compiler; the default is ``run_command``. With
+    ``process.run_command_counted`` the outcome of a compiled cell also has
+    ``cpu_time_ns`` and ``instructions``, which ``score`` reads.
     """
     cell_list = list(cells)
     outcomes: List[Tuple[Cell, Dict[str, Any]]] = []
@@ -966,7 +975,7 @@ def compile_cells(cells: Iterable[Cell], root: Path, default_timeout_seconds: fl
                 return cell, {"status": "compile_failed", "stderr": str(error)}
         start = time.perf_counter_ns()
         try:
-            process = run_command(
+            process = (run or run_command)(
                 cell.compile_command or [],
                 cell.compile_cwd,
                 timeout_seconds,
@@ -1015,13 +1024,17 @@ def compile_cells(cells: Iterable[Cell], root: Path, default_timeout_seconds: fl
         precompile_error = precompile_artifact(cell, root, timeout_seconds)
         if precompile_error:
             return cell, {"status": "compile_failed", "wall_time_ns": wall_time_ns, "stderr": precompile_error[-8192:]}
-        return cell, {
+        outcome = {
             "status": "compiled",
             "wall_time_ns": wall_time_ns,
             "artifact_bytes": cell.artifact.stat().st_size,
             "stripped": True,
             "precompiled": cell.precompiled is not None,
         }
+        for name in ("cpu_time_ns", "instructions"):
+            if getattr(process, name, None) is not None:
+                outcome[name] = getattr(process, name)
+        return cell, outcome
 
     for index, cell in enumerate(available):
         progress.report("compile", index, len(available), f"{cell.benchmark['id']} {cell.configuration['id']}")

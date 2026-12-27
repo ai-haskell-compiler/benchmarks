@@ -1,0 +1,242 @@
+import contextlib
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from aihc_bench.compare import CompareError
+from aihc_bench.process import run_command_counted
+from aihc_bench.runner import build_cells, compile_cells
+from aihc_bench.score import (
+    LEVEL_WEIGHTS,
+    Weights,
+    compile_interleaved,
+    format_score,
+    score_report,
+    select_score_configuration,
+)
+
+
+def configuration(identifier, family="aihc", profile="O2", backend="native"):
+    return {
+        "id": identifier,
+        "compiler_family": family,
+        "compiler_version": "commit" if family == "aihc" else "9.14.1",
+        "backend": backend,
+        "gc": "semispace",
+        "optimization": profile,
+        "aihc_target": "{aihc_native_target}",
+        "runtime_stats": "aihc",
+        "compile": ["compiler", "{source}", "--output", "{artifact}"],
+        "run": ["{artifact}"],
+    }
+
+
+CONFIG = {
+    "platforms": {"test-platform": {"aihc_native_target": "test-native"}},
+    "measurement": {"process_timeout_seconds": 5, "compile_timeout_seconds": 5, "runs": 5},
+    "setup_timeout_seconds": 5,
+    "benchmarks": [
+        {"id": "fib", "package": "fib", "source": "fib.hs", "expected_stdout": "ok\n"},
+        {"id": "fact", "package": "fact", "source": "fact.hs", "expected_stdout": "ok\n"},
+    ],
+    "configurations": [
+        configuration("aihc-native-O0", profile="O0"),
+        configuration("aihc-native-O2"),
+        configuration("aihc-wasm-O2", backend="wasm"),
+        configuration("ghc-native-O2", family="ghc"),
+    ],
+}
+
+
+def side(compile_cost, run_cost, size, status="ok", field="instructions"):
+    """One side of a result: three compiles and three runs with a little spread."""
+    spread = (1.0, 1.001, 0.999)
+    return {
+        "status": status,
+        "compile_samples": [{field: compile_cost * factor, "cpu_time_ns": 7, "artifact_bytes": size} for factor in spread],
+        "samples": [{field: run_cost * factor, "cpu_time_ns": 7} for factor in spread],
+    }
+
+
+def entry(benchmark, level, a, b):
+    return {"benchmark": benchmark, "configuration": f"aihc-native-{level}", "optimization": level, "sides": [a, b]}
+
+
+def every_level(a, b, benchmark="fib"):
+    return [entry(benchmark, level, a, b) for level in LEVEL_WEIGHTS]
+
+
+class ScoreTests(unittest.TestCase):
+    def test_each_level_weighs_compile_run_and_size_with_its_own_exponents(self):
+        # B compiles 10% slower, runs 20% faster, and is 5% larger.
+        score = score_report(every_level(side(1000, 1000, 1000), side(1100, 800, 1050)))
+        levels = {level["level"]: level for level in score["levels"]}
+        self.assertEqual((score["compile_metric"], score["run_metric"]), ("instructions", "instructions"))
+        self.assertAlmostEqual(levels["O0"]["change"], 1.1 * 0.8 ** 0.25 - 1, places=6)
+        self.assertAlmostEqual(levels["O1"]["change"], 1.1 * 0.8 * 1.05 ** 0.25 - 1, places=6)
+        self.assertAlmostEqual(levels["O2"]["change"], 0.8 - 1, places=6)
+        self.assertAlmostEqual(levels["Os"]["change"], 1.05 - 1, places=6)
+        self.assertEqual({name: level["verdict"] for name, level in levels.items()}, {"O0": "worse", "O1": "better", "O2": "better", "Os": "worse"})
+        self.assertAlmostEqual(levels["O1"]["compile"], 0.1, places=6)
+        self.assertAlmostEqual(levels["O1"]["run"], -0.2, places=6)
+
+    def test_the_level_score_is_the_geometric_mean_over_the_benchmarks(self):
+        results = [entry("fib", "O2", side(1, 1000, 1), side(1, 500, 1)), entry("fact", "O2", side(1, 1000, 1), side(1, 2000, 1))]
+        (level,) = score_report(results)["levels"]
+        self.assertAlmostEqual(level["change"], 0.0, places=6)
+        self.assertEqual(level["verdict"], "no difference")
+
+    def test_a_change_below_the_minimum_effect_gets_no_verdict(self):
+        results = [entry("fib", "O2", side(1, 100000, 1), side(1, 99700, 1))]
+        self.assertEqual(score_report(results)["levels"][0]["verdict"], "no difference")
+        self.assertEqual(score_report(results, minimum_effect=0.001)["levels"][0]["verdict"], "better")
+
+    def test_a_change_inside_the_noise_gets_no_verdict(self):
+        a = {"status": "ok", "compile_samples": [{"artifact_bytes": 1}], "samples": [{"instructions": value} for value in (100, 140, 90, 120, 105)]}
+        b = {"status": "ok", "compile_samples": [{"artifact_bytes": 1}], "samples": [{"instructions": value} for value in (95, 135, 88, 99, 125)]}
+        (level,) = score_report([entry("fib", "O2", a, b)])["levels"]
+        self.assertLess(level["change"], -0.005)
+        self.assertLess(level["interval"][0], 0)
+        self.assertGreater(level["interval"][1], 0)
+        self.assertEqual(level["verdict"], "no difference")
+
+    def test_a_benchmark_that_only_side_b_fails_makes_the_level_worse(self):
+        results = [
+            entry("fib", "O2", side(1, 1000, 1), side(1, 500, 1)),
+            entry("fact", "O2", side(1, 1000, 1), side(1, 500, 1, status="validation_failed")),
+            entry("fib", "Os", side(1, 1, 1000, status="compile_failed"), side(1, 1, 900)),
+        ]
+        levels = {level["level"]: level for level in score_report(results)["levels"]}
+        self.assertEqual(levels["O2"]["verdict"], "worse")
+        self.assertEqual(levels["O2"]["broken"], ["fact: validation_failed"])
+        # A benchmark that side A fails says nothing about the change.
+        self.assertEqual(levels["Os"]["verdict"], "no result")
+        self.assertEqual(levels["Os"]["excluded"], ["fib: compile_failed"])
+
+    def test_one_missing_instruction_count_moves_every_cell_to_cpu_time(self):
+        a, b = side(1000, 1000, 1000), side(900, 900, 1000)
+        b["samples"][1]["instructions"] = None
+        for sample, cpu in zip(b["samples"], (50, 51, 49)):
+            sample["cpu_time_ns"] = cpu
+        for sample, cpu in zip(a["samples"], (100, 101, 99)):
+            sample["cpu_time_ns"] = cpu
+        score = score_report([entry("fib", "O1", a, b)])
+        self.assertEqual((score["compile_metric"], score["run_metric"]), ("instructions", "cpu_time"))
+        self.assertAlmostEqual(score["levels"][0]["run"], -0.5, places=6)
+        report = {"sides": [{"label": "main", "sha": "a" * 40}, {"label": "worktree", "sha": None}], "rounds": 3, "compile_rounds": 3, "score": score}
+        text = format_score(report)
+        self.assertIn("no instruction counts", text)
+        self.assertIn("verdict for B: better", text)
+        self.assertIn("| `-O1` | compile 1, run 1, size 0.25 | 1 |", format_score(report, markdown=True))
+
+    def test_selection_keeps_one_aihc_configuration_for_each_level(self):
+        selected = select_score_configuration(CONFIG, levels=["O0", "O2"])
+        self.assertEqual([item["id"] for item in selected["configurations"]], ["aihc-native-O0", "aihc-native-O2"])
+        selected = select_score_configuration(CONFIG, benchmarks=["fib"], levels=["O2"], backend="wasm")
+        self.assertEqual([item["id"] for item in selected["configurations"]], ["aihc-wasm-O2"])
+        self.assertEqual([item["id"] for item in selected["benchmarks"]], ["fib"])
+        with self.assertRaises(CompareError):
+            select_score_configuration(CONFIG)  # no O1 and no Os configuration
+        with self.assertRaises(CompareError):
+            select_score_configuration(CONFIG, benchmarks=["nope"], levels=["O2"])
+        doubled = dict(CONFIG, configurations=CONFIG["configurations"] + [configuration("aihc-native-other-O2")])
+        with self.assertRaises(CompareError):
+            select_score_configuration(doubled, levels=["O2"])
+
+
+class CompileTests(unittest.TestCase):
+    def _cells(self, root):
+        (root / "fib.hs").write_text("main = putStrLn \"ok\"\n")
+        selected = select_score_configuration(CONFIG, benchmarks=["fib"], levels=["O0", "O2"])
+        with patch.dict(os.environ, {"AIHC_BENCH_TOOLCHAINS": "/toolchains"}):
+            return selected, [
+                build_cells(selected, "test-platform", {"sha": label * 10}, root / label, root, {"fib": "compare"})
+                for label in ("aaaa", "bbbb")
+            ]
+
+    def test_compiles_alternate_and_a_level_without_compile_weight_compiles_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            selected, sides = self._cells(root)
+            calls = []
+            entered = []
+
+            def compile_all(cells, root_, timeout, run=None):
+                (cell,) = cells
+                calls.append((cell.configuration["optimization"], cell.commit_sha[:1]))
+                self.assertIs(run, run_command_counted)
+                return [(cell, {"status": "compiled", "wall_time_ns": 9, "cpu_time_ns": 5, "instructions": 100 + len(calls), "artifact_bytes": 10})]
+
+            @contextlib.contextmanager
+            def enter_side(index):
+                entered.append(index)
+                yield
+
+            compiled, samples = compile_interleaved(sides, selected, root, 3, LEVEL_WEIGHTS, enter_side, compile_all=compile_all, log=lambda _: None)
+
+        self.assertEqual([call for call in calls if call[0] == "O0"], [("O0", "a"), ("O0", "b"), ("O0", "b"), ("O0", "a"), ("O0", "a"), ("O0", "b")])
+        self.assertEqual([call for call in calls if call[0] == "O2"], [("O2", "a"), ("O2", "b")])
+        self.assertEqual(entered, [0 if side == "a" else 1 for _, side in calls])
+        self.assertEqual([len(side) for side in samples[("fib", "aihc-native-O0")]], [3, 3])
+        self.assertEqual([len(side) for side in samples[("fib", "aihc-native-O2")]], [1, 1])
+        self.assertEqual([[outcome["status"] for _, outcome in side] for side in compiled], [["compiled", "compiled"]] * 2)
+
+    def test_a_cell_that_fails_to_compile_is_not_compiled_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            selected, sides = self._cells(root)
+            calls = []
+
+            def compile_all(cells, root_, timeout, run=None):
+                (cell,) = cells
+                calls.append((cell.configuration["optimization"], cell.commit_sha[:1]))
+                failed = calls[-1] == ("O0", "b")
+                return [(cell, {"status": "compile_failed", "stderr": "boom"} if failed else {"status": "compiled", "cpu_time_ns": 5, "artifact_bytes": 10})]
+
+            compiled, samples = compile_interleaved(
+                sides, selected, root, 3, LEVEL_WEIGHTS, lambda _: contextlib.nullcontext(), compile_all=compile_all, log=lambda _: None
+            )
+
+        self.assertEqual(calls.count(("O0", "a")), 1)
+        self.assertEqual(calls.count(("O0", "b")), 1)
+        self.assertEqual(compiled[1][0][1]["status"], "compile_failed")
+        self.assertEqual(samples[("fib", "aihc-native-O0")][1], [])
+
+    def test_compile_cells_records_what_a_counted_compile_cost(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _, sides = self._cells(root)
+            cell = sides[0][0]
+
+            def counted(command, cwd, timeout, environment=None):
+                cell.artifact.write_bytes(b"binary")
+                completed = subprocess.CompletedProcess(command, 0, "", "")
+                completed.cpu_time_ns = 1234
+                completed.instructions = 5678
+                return completed
+
+            with patch("aihc_bench.runner.run_command", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                ((_, outcome),) = compile_cells([cell], root, 30, run=counted)
+                ((_, plain),) = compile_cells([cell], root, 30, run=lambda command, *_: counted(command, None, 0) and subprocess.CompletedProcess(command, 0, "", ""))
+
+        self.assertEqual((outcome["status"], outcome["cpu_time_ns"], outcome["instructions"]), ("compiled", 1234, 5678))
+        self.assertNotIn("cpu_time_ns", plain)
+
+    def test_a_counted_command_reports_cpu_time_and_times_out_like_run_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            done = run_command_counted([sys.executable, "-c", "print(sum(range(200000)))"], Path(directory), 30)
+            self.assertEqual((done.returncode, done.stdout.strip()), (0, str(sum(range(200000)))))
+            self.assertGreater(done.cpu_time_ns, 0)
+            self.assertTrue(done.instructions is None or done.instructions > 0)
+            failed = run_command_counted([sys.executable, "-c", "import sys; sys.stderr.write('no'); sys.exit(3)"], Path(directory), 30)
+            self.assertEqual((failed.returncode, failed.stderr), (3, "no"))
+            with self.assertRaises(subprocess.TimeoutExpired):
+                run_command_counted([sys.executable, "-c", "import time; time.sleep(30)"], Path(directory), 0.2)
+
+
+if __name__ == "__main__":
+    unittest.main()
