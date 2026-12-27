@@ -798,6 +798,9 @@ These measures keep the spread of the instruction counts small:
 - Each side has a copy of its compiler and of its checkout. The paths of the
   two sides have the same length, because a program does more work for a
   longer path. If a length differs, the command stops with a message.
+- The runs of one program follow each other, and the one that does not count
+  goes directly before the others. The kernel then still has the files that
+  the program reads in its cache.
 
 On macOS, the score leaves out `aihc-cpp-stackage` and
 `aihc-parser-stackage`. They read thousands of files, so most of what they
@@ -823,6 +826,13 @@ can avoid:
   warm-up run; without them it takes three compiles and five runs. One sample
   shows no spread, so only `--minimum-effect` separates a change from the
   noise. `--rounds` and `--compile-rounds` take more samples.
+- With counters, several compiles go at the same time (`--jobs`, by default
+  half of the processors, with 6 GiB of memory for each). Each uses one thread
+  and has its own copy of the prepared store. Their wall times are not
+  comparable. Without counters, one compile goes at a time.
+- `--quick` scores the four benchmarks in `QUICK_BENCHMARKS`, which are cheap
+  and have little noise. Use it to look for a change, and all benchmarks to
+  decide about one.
 - A level that gives the compile no weight compiles each cell once.
 - `--compiler PATH` takes an `aihc` already built from the `--worktree`
   checkout, such as an incremental build, in place of a Nix build of side B.
@@ -835,7 +845,7 @@ The verdict of a level is `better` or `worse` only when the change is at
 least `--minimum-effect` (0.5%) and its bootstrap 95% interval excludes zero;
 otherwise it is `no difference`. A benchmark that A compiles and runs and B
 does not makes the level `worse` whatever the rest says. `--json` prints the
-score for a program to read. Like `compare`, the full report goes to
+score and every sample for a program to read. Like `compare`, the full report goes to
 `adhoc_runs` and is never uploaded.
 
 ## Measurement
