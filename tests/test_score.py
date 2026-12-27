@@ -15,9 +15,11 @@ from aihc_bench.process import ProcessMeasurement, run_command_counted
 from aihc_bench.runner import build_cells, compile_cells
 from aihc_bench.score import (
     LEVEL_WEIGHTS,
+    MEASUREMENT_METHOD,
     Weights,
     baseline_is_complete,
     compile_interleaved,
+    compile_offline,
     format_score,
     run_score,
     score_report,
@@ -35,7 +37,7 @@ def configuration(identifier, family="aihc", profile="O2", backend="native"):
         "optimization": profile,
         "aihc_target": "{aihc_native_target}",
         "runtime_stats": "aihc",
-        "compile": ["compiler", "{source}", "--output", "{artifact}"],
+        "compile": ["compiler", "build", "{source}", "--output", "{artifact}", "+RTS", "-N", "-RTS"],
         "run": ["{artifact}"],
     }
 
@@ -129,12 +131,28 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(levels["Os"]["verdict"], "no result")
         self.assertEqual(levels["Os"]["excluded"], ["fib: compile_failed"])
 
+    def test_the_allocated_bytes_are_in_the_report_and_not_in_the_score(self):
+        a, b = side(1000, 1000, 1000), side(1000, 1000, 1000)
+        for sample in a["samples"]:
+            sample["allocated_bytes"] = 200
+        for sample in b["samples"]:
+            sample["allocated_bytes"] = 150
+        score = score_report([entry("fib", "O1", a, b), entry("fact", "O1", side(1, 1, 1), side(1, 1, 1))])
+        (level,) = score["levels"]
+        self.assertAlmostEqual(level["change"], 0.0, places=6)
+        # A benchmark without the number does not count.
+        self.assertAlmostEqual(level["allocated"], -0.25, places=6)
+        report = {"sides": [{"label": "main", "sha": None}, {"label": "worktree", "sha": None}], "rounds": 3, "compile_rounds": 3, "score": score}
+        self.assertIn("allocated -25.00%", format_score(report))
+
     def test_one_missing_instruction_count_moves_every_cell_to_cpu_time(self):
         a, b = side(1000, 1000, 1000), side(900, 900, 1000)
         b["samples"][1]["instructions"] = None
-        for sample, cpu in zip(b["samples"], (50, 51, 49)):
+        # Other work on the machine only adds CPU time, so the minimum counts
+        # and the slow samples of side B do not.
+        for sample, cpu in zip(b["samples"], (90, 95, 50)):
             sample["cpu_time_ns"] = cpu
-        for sample, cpu in zip(a["samples"], (100, 101, 99)):
+        for sample, cpu in zip(a["samples"], (100, 101, 103)):
             sample["cpu_time_ns"] = cpu
         score = score_report([entry("fib", "O1", a, b)])
         self.assertEqual((score["compile_metric"], score["run_metric"]), ("instructions", "cpu_time"))
@@ -214,9 +232,31 @@ class CompileTests(unittest.TestCase):
             )
 
         self.assertEqual(calls.count(("O0", "a")), 1)
-        self.assertEqual(calls.count(("O0", "b")), 1)
+        # The offline compile and the one with the network, and no later round.
+        self.assertEqual(calls.count(("O0", "b")), 2)
         self.assertEqual(compiled[1][("fib", "aihc-native-O0")][1]["status"], "compile_failed")
         self.assertEqual(samples[("fib", "aihc-native-O0")][1], [])
+
+    def test_only_a_compile_without_the_network_counts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _, sides = self._cells(root)
+            commands = []
+            cache = set()
+
+            def compile_all(cells, root_, timeout, run=None):
+                (cell,) = cells
+                commands.append(cell.compile_command)
+                if "--offline" in cell.compile_command and not cache:
+                    return [(cell, {"status": "compile_failed", "stderr": "the network is disabled"})]
+                cache.add("package")
+                return [(cell, {"status": "compiled", "instructions": 100 if "--offline" in cell.compile_command else 154})]
+
+            first = compile_offline(compile_all, sides[0][0], root, 5)
+            self.assertEqual((first["instructions"], len(commands)), (100, 3))
+            second = compile_offline(compile_all, sides[0][0], root, 5)
+            self.assertEqual((second["instructions"], len(commands)), (100, 4))
+            self.assertEqual(commands[0][:3], ["compiler", "build", "--offline"])
 
     def _score(self, root, database, log, instructions=True, fresh=False):
         """One whole score with fake compilers: B compiles 10% cheaper and runs 20% cheaper."""
@@ -233,6 +273,8 @@ class CompileTests(unittest.TestCase):
             label = cell.commit_sha[:4]
             compiles.append(label)
             self.assertEqual(cell.compile_environment["AIHC_CACHE"], "off")
+            self.assertIn("-N1", cell.compile_command)
+            self.assertNotIn("-N", cell.compile_command)
             cost = 1000 if label == "aaaa" else 900
             return [(cell, {"status": "compiled", "cpu_time_ns": cost, "instructions": cost if instructions else None, "artifact_bytes": 10})]
 
@@ -302,10 +344,12 @@ class CompileTests(unittest.TestCase):
             database.close()
 
     def test_baseline_is_complete_needs_an_instruction_count_in_every_sample(self):
-        good = {"status": "ok", "compile_samples": [{"instructions": 5}], "samples": [{"instructions": 7}, {"instructions": 8}]}
+        good = {"status": "ok", "method": MEASUREMENT_METHOD, "compile_samples": [{"instructions": 5}], "samples": [{"instructions": 7}, {"instructions": 8}]}
         self.assertTrue(baseline_is_complete(good))
         self.assertFalse(baseline_is_complete(None))
         self.assertFalse(baseline_is_complete(dict(good, status="run_failed")))
+        # A side A from before a change of the method has other costs.
+        self.assertFalse(baseline_is_complete({key: value for key, value in good.items() if key != "method"}))
         self.assertFalse(baseline_is_complete(dict(good, samples=[{"instructions": 7}, {"instructions": None}])))
         self.assertFalse(baseline_is_complete(dict(good, compile_samples=[])))
         # A score that asks for more samples than the record has measures side A again.

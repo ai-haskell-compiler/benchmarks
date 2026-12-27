@@ -10,9 +10,11 @@ confidence interval on that ratio. Results are stored locally in
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import random
+import shutil
 import statistics
 import subprocess
 from contextlib import contextmanager
@@ -24,7 +26,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tupl
 from .git_history import GitError, create_worktree, remove_worktree
 from .measurement import INVOCATION_METRICS, _sample_record, run_status
 from .process import ProcessMeasurement, run_measured
-from .runner import Cell, build_cells, compile_cells, compiler_root, _prepare_aihc_store
+from .runner import Cell, build_cells, compile_cells, compiler_root, _archive_store, _prepare_aihc_store
 from .toolchain import CompilerDoesNotBuild, build_compiler
 from .schema import new_run_id, utc_now
 from .wasm_sysroot import wasm_environment_for_commit
@@ -172,9 +174,14 @@ def build_side_cells(
         except CompilerDoesNotBuild as error:
             raise CompareError(f"[{side.label}] the compiler does not build:\n{error.detail[-2000:]}") from error
     store = root / ".cache" / "compare-stores" / _side_key(side)
+    # A store that an earlier comparison left has the dependencies of its
+    # benchmarks. Each compile must build them, so the store starts empty and
+    # each compile starts from the archive of the prepared store.
+    shutil.rmtree(store, ignore_errors=True)
     setup_errors = _prepare_aihc_store(config, platform_id, side.worktree, root, store, timeout, compiler=program)
     for target, detail in setup_errors.items():
         log(f"[{side.label}] runtime for {target} unavailable: {detail.splitlines()[0]}")
+    archive = _archive_store(store)
     return build_cells(
         config,
         platform_id,
@@ -184,6 +191,7 @@ def build_side_cells(
         {benchmark["id"]: "compare" for benchmark in config["benchmarks"]},
         aihc_store=store,
         aihc_setup_errors=setup_errors,
+        store_archive=archive,
         compiler=program,
     )
 
@@ -191,7 +199,9 @@ def build_side_cells(
 def _side_key(side: Side) -> str:
     if side.sha:
         return side.sha
-    return "worktree-" + str(abs(hash(str(side.worktree))) % 10**8)
+    # Not ``hash``: it differs in each process, and each command then left
+    # another store and another set of artifacts on the disk.
+    return "worktree-" + hashlib.sha256(str(side.worktree).encode("utf-8")).hexdigest()[:8]
 
 
 def measure_interleaved(

@@ -10,6 +10,7 @@ from aihc_bench.compare import (
     CompareError,
     Side,
     bootstrap_ratio,
+    build_side_cells,
     format_report,
     measure_interleaved,
     prepare_side,
@@ -20,7 +21,7 @@ from aihc_bench.compare import (
 from aihc_bench.database import Database
 from aihc_bench.process import ProcessMeasurement
 from aihc_bench.toolchain import Compiler
-from aihc_bench.runner import build_cells
+from aihc_bench.runner import build_cells, compile_cells
 
 
 def configuration(identifier, family="aihc", profile="O2", backend="native"):
@@ -156,6 +157,38 @@ class CompareTests(unittest.TestCase):
             self.assertEqual(seen["store"], root / ".cache" / "compare-stores" / ("a" * 40))
             self.assertIsInstance(seen["timeout"], float)
             self.assertEqual(seen["timeout"], 5.0)
+
+    def test_each_compile_of_a_side_starts_from_the_prepared_store(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "fib.hs").write_text("main = putStrLn \"ok\"\n")
+            selected = select_configuration(CONFIG, benchmarks=["fib"], profile="O2")
+            side = Side("old", "a" * 40, root / "wt-a", False)
+            store = root / ".cache" / "compare-stores" / ("a" * 40)
+            # A dependency that an earlier comparison installed.
+            store.mkdir(parents=True)
+            (store / "dependency").write_text("old")
+            contents = []
+
+            def fake_prepare(config, platform_id, worktree, root_, store_, timeout_seconds, compiler):
+                store_.mkdir(parents=True, exist_ok=True)
+                (store_ / "aihc-base").write_text("core")
+                return {}
+
+            def compiler(command, cwd, timeout, environment=None):
+                contents.append(sorted(path.name for path in store.iterdir()))
+                (store / "dependency").write_text("new")
+                return subprocess.CompletedProcess(command, 1, "", "")
+
+            with (
+                patch.dict(os.environ, {"AIHC_BENCH_TOOLCHAINS": "/toolchains"}),
+                patch("aihc_bench.compare.build_compiler", return_value=Compiler(Path("/store/aihc/bin/aihc"), Path("/store/aihc"))),
+                patch("aihc_bench.compare._prepare_aihc_store", side_effect=fake_prepare),
+            ):
+                cells = build_side_cells(side, selected, "test-platform", root, lambda _: None)
+            for _ in range(2):
+                compile_cells(cells[:1], root, 5, run=compiler)
+            self.assertEqual(contents, [["aihc-base"], ["aihc-base"]])
 
     def test_prepare_side_gives_the_commit_wasm_sysroot_to_the_store_and_restores_it(self):
         with tempfile.TemporaryDirectory() as directory:
