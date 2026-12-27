@@ -301,9 +301,10 @@ class CompileTests(unittest.TestCase):
             self.assertEqual((second["instructions"], len(commands)), (100, 4))
             self.assertEqual(commands[0][:3], ["compiler", "build", "--offline"])
 
-    def _score(self, root, database, log, instructions=True, fresh=False, label_b="bbbb"):
+    def _score(self, root, database, log, instructions=True, fresh=False, label_b="bbbb", platform="test-platform"):
         """One whole score with fake compilers: B compiles 10% cheaper and runs 20% cheaper."""
         selected = select_score_configuration(CONFIG, benchmarks=["fib"], levels=["O0", "O2"])
+        selected["platforms"] = {platform: CONFIG["platforms"]["test-platform"]}
         built, compiles, runs = [], [], []
 
         def build_side_cells(side, config, platform_id, root_, log_, isolated):
@@ -338,7 +339,7 @@ class CompileTests(unittest.TestCase):
             patch("aihc_bench.score.compile_interleaved", side_effect=partial(compile_interleaved, compile_all=compile_all)),
         ):
             report = run_score(
-                config=selected, platform_id="test-platform", root=root, aihc_repository=root, sides=sides, rounds=2, compile_rounds=2,
+                config=selected, platform_id=platform, root=root, aihc_repository=root, sides=sides, rounds=2, compile_rounds=2,
                 baselines=None if fresh else database, experiments={"fib": "fib-experiment"}, invoke=invoke, log=log.append,
             )
         return report, built, compiles, runs
@@ -373,6 +374,18 @@ class CompileTests(unittest.TestCase):
             _, built, _, _ = self._score(root, database, log, fresh=True)
             self.assertEqual(built, ["aaaa", "bbbb"])
             database.close()
+
+    def test_a_stored_baseline_needs_a_larger_change_on_macos(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "fib.hs").write_text("main = putStrLn \"ok\"\n")
+            database = Database(root / "state.sqlite3")
+            effects = [
+                self._score(root, database, [], platform=platform)[0]["score"]["minimum_effect"]
+                for platform in ("aarch64-darwin", "aarch64-darwin", "x86_64-linux", "x86_64-linux")
+            ]
+            database.close()
+        self.assertEqual(effects, [0.005, 0.02, 0.005, 0.005])
 
     def test_paths_of_different_lengths_stop_the_score(self):
         with tempfile.TemporaryDirectory() as directory:

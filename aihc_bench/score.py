@@ -64,6 +64,11 @@ CONFIDENCE = 0.95
 #: Without it, a pass whose effect is near zero changes level each time that
 #: someone measures it.
 MINIMUM_EFFECT = 0.005
+#: The same for a stored side A on macOS. The counts there include the kernel,
+#: which does more work on a busy machine. The two sides of one command change
+#: together, but a stored side A does not. For compilers that optimize
+#: equally, a side A from a different hour gave changes from -1.1% to 1.2%.
+MINIMUM_EFFECT_STORED_MACOS = 0.02
 #: How much longer than its limit a compile can take when several go at the
 #: same time. The limit is for a compile that has all processors. With one
 #: thread, 5 others, and a busy machine, two compiles of 250 s took 600 s.
@@ -112,7 +117,7 @@ ESTIMATES: Dict[str, Callable[[Sequence[float]], float]] = {"instructions": stat
 FILE_READING_PACKAGES = ("aihc-cpp-stackage", "aihc-parser-stackage")
 
 #: The benchmarks of ``score --quick``: cheap ones with little noise.
-QUICK_BENCHMARKS = ("rsa-verify-v1", "sha-digest-v2", "pubgrub-solve-v1", "fgl-queries-v1")
+QUICK_BENCHMARKS = ("fgl-queries-v1", "happy-codegen-v1", "sha-digest-v2", "string-metrics-v1")
 
 SCORE_BACKENDS = ("native", "llvm", "wasm")
 
@@ -519,6 +524,8 @@ def run_score(
         "sides": [{"label": side.label, "sha": side.sha, "worktree": str(side.worktree)} for side in sides],
         "results": results,
     }
+    if stored and platform_id.endswith("-darwin"):
+        minimum_effect = max(minimum_effect, MINIMUM_EFFECT_STORED_MACOS)
     report["score"] = score_report(results, weights=weights, minimum_effect=minimum_effect)
     return report
 
@@ -709,6 +716,8 @@ def format_score(report: Dict[str, Any], markdown: bool = False) -> str:
     ]
     if report.get("stored_baseline_cells"):
         lines.append(f"Side A: {report['stored_baseline_cells']} of {len(report['results'])} cells come from the stored baseline of an earlier run.")
+        if report["platform"].endswith("-darwin"):
+            lines.append("The load of a Mac changes its counts, so a verdict against a stored baseline needs a larger change. For a smaller one, give --fresh-baseline.")
     if report.get("left_out"):
         lines.append(f"Left out on macOS, because the counts include the kernel: {', '.join(report['left_out'])}.")
     if "cpu_time" in (score["compile_metric"], score["run_metric"]):

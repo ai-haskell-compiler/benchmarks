@@ -814,8 +814,9 @@ only: `ri_instructions` includes the kernel, and no other field of
 So the load of a Mac changes its counts. Two scores of one compiler, at load
 averages of 60 and 25, differed by 0.9% to 1.4% in the compile count at `-O1`,
 while the two sides of each score differed by 0.2%. A stored baseline from a
-quiet hour can thus give a wrong `worse` in a busy one. If the load is
-different, use `--fresh-baseline`.
+different hour then gave a wrong `worse` (+0.8%) and a wrong `better` (-1.1%).
+So on macOS a verdict against a stored baseline needs a change of 2%. To
+decide about a smaller change, use `--fresh-baseline`.
 
 It is built to be run after every change to a pass, so it does no work it
 can avoid:
