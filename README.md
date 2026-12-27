@@ -746,6 +746,49 @@ relative to A, and a bootstrap 95% interval on that change; `--markdown` formats
 the table for a pull request. Results are stored locally in `adhoc_runs` and
 never uploaded.
 
+## Scoring a change to the optimizer
+
+```console
+nix run . -- score main --worktree /path/to/aihc
+nix run . -- score HEAD~1 HEAD --level O0 --level O1 --markdown
+```
+
+`score` answers one question for each optimization level: is build B better
+than build A for what that level is for? AIHC's
+[`docs/optimization-levels.md`](https://github.com/ai-haskell-compiler/aihc/blob/main/docs/optimization-levels.md)
+defines the levels with it. For one benchmark, the score of a level is
+`compile^c * run^r * size^s`: the cost of the timed compile, the cost of one
+run, and the size of the stripped artifact, each with the exponent the level
+gives it (`LEVEL_WEIGHTS` in `aihc_bench/score.py`):
+
+| Level | Compile | Run | Size | Meaning |
+| ----- | ------: | --: | ---: | ------- |
+| `-O0` | 1 | 0.25 | 0 | 4% less run cost pays for 1% more compile cost |
+| `-O1` | 1 | 1 | 0.25 | 1% less run cost pays for 1% more compile cost |
+| `-O2` | 0 | 1 | 0 | only the speed of the program counts |
+| `-Os` | 0 | 0 | 1 | only the size of the program counts |
+
+The score of a level is the geometric mean over the benchmarks, and the tool
+prints the change of that score from A to B. Because the score is a product,
+the change needs no baseline without an optimizer, and the changes of two
+steps multiply to the change of both.
+
+It measures the way `compare` does, with three differences. The compiles are
+measured as well as the runs: every cell of a level that weighs the compile
+is compiled `--compile-rounds` times (three) by each side, the sides taking
+turns and swapping who goes first each round, and each compile starts from
+the prepared store like a published one. Costs are instruction counts when
+the machine has counters for every sample and CPU time otherwise; CPU time
+is much noisier, and the report says which one it used. Only the AIHC
+configurations of one backend take part (`--backend`, native by default).
+
+The verdict of a level is `better` or `worse` only when the change is at
+least `--minimum-effect` (0.5%) and its bootstrap 95% interval excludes zero;
+otherwise it is `no difference`. A benchmark that A compiles and runs and B
+does not makes the level `worse` whatever the rest says. `--json` prints the
+score for a program to read. Like `compare`, the full report goes to
+`adhoc_runs` and is never uploaded.
+
 ## Measurement
 
 The runner measures complete process invocations, including native startup and
