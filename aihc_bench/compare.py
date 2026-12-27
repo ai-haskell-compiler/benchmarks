@@ -15,10 +15,11 @@ import os
 import random
 import statistics
 import subprocess
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from .git_history import GitError, create_worktree, remove_worktree
 from .measurement import INVOCATION_METRICS, _sample_record, run_status
@@ -42,6 +43,9 @@ class Side:
     sha: Optional[str]
     worktree: Path
     owned: bool
+    #: An ``aihc`` executable that someone already built from ``worktree``.
+    #: Without it, Nix builds the compiler of the worktree.
+    compiler: Optional[Path] = None
 
 
 def resolve_side(repository: Path, ref: str, cache: Path) -> Side:
@@ -57,11 +61,15 @@ def resolve_side(repository: Path, ref: str, cache: Path) -> Side:
     return Side(label=ref if ref != sha else sha[:12], sha=sha, worktree=cache / sha[:12], owned=True)
 
 
-def worktree_side(path: Path) -> Side:
+def worktree_side(path: Path, compiler: Optional[Path] = None) -> Side:
     path = path.expanduser().resolve()
     if not (path / "flake.nix").is_file():
         raise CompareError(f"{path} does not look like an AIHC checkout")
-    return Side(label="worktree", sha=None, worktree=path, owned=False)
+    if compiler is not None:
+        compiler = compiler.expanduser().resolve()
+        if not (compiler.is_file() and os.access(compiler, os.X_OK)):
+            raise CompareError(f"{compiler} is not an executable")
+    return Side(label="worktree", sha=None, worktree=path, owned=False, compiler=compiler)
 
 
 def select_configuration(
@@ -106,20 +114,37 @@ def prepare_side(
     log: Callable[[str], None],
 ) -> List[Tuple[Cell, Dict[str, Any]]]:
     """Build the compiler for one side and compile every selected cell."""
-    timeout = float(config["setup_timeout_seconds"])
     if side.owned and side.sha:
         create_worktree(aihc_repository, side.worktree, side.sha)
-    # The Wasm backend's sysroot and linker depend on the commit, as in
-    # runner.run_commit. Without them, the store preparation and the compiles
-    # of this side use the flake's preview-1 sysroot, and every Wasm cell fails.
-    # The worktree holds the history of a side without a sha.
-    wasm_environment = wasm_environment_for_commit(
-        aihc_repository if side.sha else side.worktree, side.sha or "HEAD", root, timeout
-    )
-    previous_environment = {name: os.environ.get(name) for name in wasm_environment}
-    os.environ.update(wasm_environment)
+    with applied_environment(side_environment(side, config, root, aihc_repository)):
+        cells = build_side_cells(side, config, platform_id, root, log)
+        log(f"[{side.label}] compiling {len(cells)} cells")
+        compiled = compile_cells(cells, root, float(config["measurement"]["compile_timeout_seconds"]))
+    for cell, outcome in compiled:
+        if outcome["status"] != "compiled":
+            log(f"[{side.label}] {cell.benchmark['id']} / {cell.configuration['id']}: {outcome['status']} {outcome.get('reason', '')}".rstrip())
+    return compiled
+
+
+def side_environment(side: Side, config: Dict[str, Any], root: Path, aihc_repository: Path) -> Dict[str, str]:
+    """The environment variables with which one side builds and compiles.
+
+    The Wasm backend's sysroot and linker depend on the commit, as in
+    runner.run_commit. Without them, the store preparation and the compiles
+    of this side use the flake's preview-1 sysroot, and every Wasm cell fails.
+    The worktree holds the history of a side without a sha.
+    """
+    timeout = float(config["setup_timeout_seconds"])
+    return wasm_environment_for_commit(aihc_repository if side.sha else side.worktree, side.sha or "HEAD", root, timeout)
+
+
+@contextmanager
+def applied_environment(values: Dict[str, str]) -> Iterator[None]:
+    """Set ``values`` in the process environment, and put the earlier values back after."""
+    previous_environment = {name: os.environ.get(name) for name in values}
+    os.environ.update(values)
     try:
-        return _build_and_compile(side, config, platform_id, root, timeout, log)
+        yield
     finally:
         for name, value in previous_environment.items():
             if value is None:
@@ -128,24 +153,29 @@ def prepare_side(
                 os.environ[name] = value
 
 
-def _build_and_compile(
+def build_side_cells(
     side: Side,
     config: Dict[str, Any],
     platform_id: str,
     root: Path,
-    timeout: float,
     log: Callable[[str], None],
-) -> List[Tuple[Cell, Dict[str, Any]]]:
-    log(f"[{side.label}] building the compiler")
-    try:
-        compiler = build_compiler(side.worktree, platform_id, compiler_root(root, f"compare-{_side_key(side)}"), timeout)
-    except CompilerDoesNotBuild as error:
-        raise CompareError(f"[{side.label}] the compiler does not build:\n{error.detail[-2000:]}") from error
+) -> List[Cell]:
+    """Build the compiler of one side, prepare its store, and give its cells."""
+    timeout = float(config["setup_timeout_seconds"])
+    if side.compiler is not None:
+        program = side.compiler
+        log(f"[{side.label}] using the compiler {program}")
+    else:
+        log(f"[{side.label}] building the compiler")
+        try:
+            program = build_compiler(side.worktree, platform_id, compiler_root(root, f"compare-{_side_key(side)}"), timeout).program
+        except CompilerDoesNotBuild as error:
+            raise CompareError(f"[{side.label}] the compiler does not build:\n{error.detail[-2000:]}") from error
     store = root / ".cache" / "compare-stores" / _side_key(side)
-    setup_errors = _prepare_aihc_store(config, platform_id, side.worktree, root, store, timeout, compiler=compiler.program)
+    setup_errors = _prepare_aihc_store(config, platform_id, side.worktree, root, store, timeout, compiler=program)
     for target, detail in setup_errors.items():
         log(f"[{side.label}] runtime for {target} unavailable: {detail.splitlines()[0]}")
-    cells = build_cells(
+    return build_cells(
         config,
         platform_id,
         {"sha": _side_key(side)},
@@ -154,14 +184,8 @@ def _build_and_compile(
         {benchmark["id"]: "compare" for benchmark in config["benchmarks"]},
         aihc_store=store,
         aihc_setup_errors=setup_errors,
-        compiler=compiler.program,
+        compiler=program,
     )
-    log(f"[{side.label}] compiling {len(cells)} cells")
-    compiled = compile_cells(cells, root, float(config["measurement"]["compile_timeout_seconds"]))
-    for cell, outcome in compiled:
-        if outcome["status"] != "compiled":
-            log(f"[{side.label}] {cell.benchmark['id']} / {cell.configuration['id']}: {outcome['status']} {outcome.get('reason', '')}".rstrip())
-    return compiled
 
 
 def _side_key(side: Side) -> str:

@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import counters, progress
 from .compare import CompareError, format_report, resolve_side, run_compare, select_configuration, worktree_side
+from .score import LEVEL_WEIGHTS, MINIMUM_EFFECT, SCORE_BACKENDS, format_score, run_score, select_score_configuration
 from .config import OPTIMIZATION_PROFILES, ConfigError, detect_platform, experiment_ids, load_config, suite_key
 from .database import Database
 from .git_history import DEFAULT_REMOTE, GitError, clone, clone_directory, commits, fetch, is_remote
@@ -101,6 +102,49 @@ def _dispatch(
         )
         database.record_adhoc(report)
         print(format_report(report, markdown=arguments.markdown))
+        return
+
+    if arguments.command == "score":
+        repository = _repository(arguments, root)
+        if arguments.b is None and not arguments.worktree:
+            raise ValueError("give a second commit or --worktree PATH")
+        if arguments.b is not None and arguments.worktree:
+            raise ValueError("--worktree replaces the second commit; give one or the other")
+        if arguments.compiler and not arguments.worktree:
+            raise ValueError("--compiler needs --worktree, the checkout that the compiler comes from")
+        # Instruction counts repeat, so two samples show their spread and a
+        # stored baseline is as good as a new one. CPU time needs more
+        # samples, and both sides in the same minutes.
+        counted = not counters.probe().startswith("unavailable")
+        rounds = arguments.rounds or (2 if counted else 5)
+        compile_rounds = arguments.compile_rounds or (2 if counted else 3)
+        if rounds < 1 or compile_rounds < 1:
+            raise ValueError("--rounds and --compile-rounds must be at least 1")
+        cache = root / ".cache" / "compare"
+        side_a = resolve_side(repository, arguments.a, cache)
+        if arguments.worktree:
+            side_b = worktree_side(Path(arguments.worktree), Path(arguments.compiler) if arguments.compiler else None)
+        else:
+            side_b = resolve_side(repository, arguments.b, cache)
+        selected = select_score_configuration(config, benchmarks=arguments.bench, levels=arguments.level, backend=arguments.backend)
+        report = run_score(
+            config=selected,
+            platform_id=platform_id,
+            root=root,
+            aihc_repository=repository,
+            sides=(side_a, side_b),
+            rounds=rounds,
+            compile_rounds=compile_rounds,
+            minimum_effect=arguments.minimum_effect / 100,
+            baselines=database if counted and not arguments.fresh_baseline else None,
+            experiments=experiments,
+            log=lambda message: print(message, file=sys.stderr),
+        )
+        database.record_adhoc(report)
+        if arguments.json:
+            print(json.dumps({key: report[key] for key in ("id", "created_at", "platform", "rounds", "compile_rounds", "stored_baseline_cells", "sides", "score")}, indent=2))
+        else:
+            print(format_score(report, markdown=arguments.markdown))
         return
 
     if arguments.command == "window":
@@ -547,6 +591,22 @@ def _parser() -> argparse.ArgumentParser:
     compare.add_argument("--profile", choices=list(OPTIMIZATION_PROFILES))
     compare.add_argument("--rounds", type=int, default=10, help="interleaved A/B rounds per cell")
     compare.add_argument("--markdown", action="store_true", help="print a Markdown table")
+
+    score = subparsers.add_parser("score", help="say for each optimization level whether build B is better than build A")
+    score.add_argument("a", help="commit, branch or tag for side A")
+    score.add_argument("b", nargs="?", help="commit, branch or tag for side B")
+    score.add_argument("--worktree", help="use this AIHC checkout, including uncommitted changes, as side B")
+    score.add_argument("--aihc-repo", help=_REPO_HELP)
+    score.add_argument("--bench", action="append", default=[], metavar="ID", help="benchmark id; repeatable, default all")
+    score.add_argument("--level", action="append", required=True, choices=list(LEVEL_WEIGHTS), help="the optimization level to score; repeat it to check other levels too")
+    score.add_argument("--backend", choices=list(SCORE_BACKENDS), default="native")
+    score.add_argument("--compiler", metavar="PATH", help="an aihc executable already built from the --worktree checkout; without it, Nix builds side B")
+    score.add_argument("--fresh-baseline", action="store_true", help="measure side A again and do not use or keep a stored baseline")
+    score.add_argument("--rounds", type=int, default=0, help="runs of each program by each side; default 2 with instruction counters, 5 without")
+    score.add_argument("--compile-rounds", type=int, default=0, help="compiles of each program by each side, for a level that weighs the compile; default 2 with instruction counters, 3 without")
+    score.add_argument("--minimum-effect", type=float, default=MINIMUM_EFFECT * 100, metavar="PERCENT", help="smallest change of a score that gives a verdict")
+    score.add_argument("--markdown", action="store_true", help="print Markdown tables")
+    score.add_argument("--json", action="store_true", help="print the score as JSON")
 
     watch = subparsers.add_parser("watch", help="benchmark commit after commit, explaining each choice (what ./bench runs)")
     watch.add_argument("--aihc-repo", help=_REPO_HELP)

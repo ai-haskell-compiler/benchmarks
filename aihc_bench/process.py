@@ -217,6 +217,39 @@ def raise_open_files_limit() -> int:
     return soft
 
 
+def run_command_counted(
+    command: Iterable[str],
+    cwd: Path,
+    timeout_seconds: float,
+    environment_overrides: Optional[Dict[str, str]] = None,
+) -> subprocess.CompletedProcess:
+    """``run_command`` that also says what the command cost.
+
+    The result has two more attributes: ``cpu_time_ns``, the user and system
+    time of the command and of the children it waited for, and
+    ``instructions``, which is ``None`` on a machine without counters. On
+    Linux the instructions include every child. On macOS they are those of
+    the command's own process, so the C compiler and the linker that a
+    compiler starts are not in them.
+
+    A command that runs out of time raises ``subprocess.TimeoutExpired``, as
+    ``run_command`` does.
+    """
+    argv = list(command)
+    measured = run_measured(argv, cwd, timeout_seconds, environment_overrides)
+    if measured.timed_out:
+        raise subprocess.TimeoutExpired(argv, timeout_seconds)
+    completed = subprocess.CompletedProcess(
+        argv,
+        measured.exit_code,
+        measured.stdout.decode("utf-8", errors="replace"),
+        measured.stderr.decode("utf-8", errors="replace"),
+    )
+    completed.cpu_time_ns = measured.cpu_time_ns  # type: ignore[attr-defined]
+    completed.instructions = measured.instructions  # type: ignore[attr-defined]
+    return completed
+
+
 def run_command(
     command: Iterable[str],
     cwd: Path,
