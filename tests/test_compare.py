@@ -190,6 +190,37 @@ class CompareTests(unittest.TestCase):
                 compile_cells(cells[:1], root, 5, run=compiler)
             self.assertEqual(contents, [["aihc-base"], ["aihc-base"]])
 
+    def test_the_two_sides_start_their_compilers_from_equally_long_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            executable = root / "nix-store" / "bin" / "aihc"
+            executable.parent.mkdir(parents=True)
+            executable.write_bytes(b"\x7fELF")
+            wrapper = root / "wrapper"
+            wrapper.write_text(f'#!/bin/sh\nexport A=1\n\nexec {executable} +RTS -M4G -RTS "$@"\n')
+            checkout = root / "a-developer-checkout"
+            checkout.mkdir()
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            (checkout / ".gitignore").write_text("build\n")
+            (checkout / "build").write_text("ignored")
+            (checkout / "library").write_text("not committed yet")
+            selected = select_configuration(CONFIG, benchmarks=["fib"], profile="O2")
+            sides = (
+                Side("old", "a" * 40, root / ".cache" / "compare" / ("a" * 40), True),
+                Side("worktree", None, checkout, False, compiler=executable),
+            )
+            with (
+                patch.dict(os.environ, {"AIHC_BENCH_TOOLCHAINS": "/toolchains"}),
+                patch("aihc_bench.compare.build_compiler", return_value=Compiler(wrapper, wrapper)),
+                patch("aihc_bench.compare._prepare_aihc_store", return_value={}) as prepare,
+            ):
+                cells = [build_side_cells(side, selected, "test-platform", root, lambda _: None, isolated=True)[0] for side in sides]
+            compilers = [call.kwargs["compiler"] for call in prepare.call_args_list]
+            self.assertEqual([path.read_bytes() for path in compilers], [b"\x7fELF"] * 2)
+            self.assertEqual(len(str(compilers[0])), len(str(compilers[1])))
+            self.assertEqual(len(str(cells[0].compile_cwd)), len(str(cells[1].compile_cwd)))
+            self.assertEqual(sorted(path.name for path in cells[1].compile_cwd.iterdir()), [".gitignore", "library"])
+
     def test_prepare_side_gives_the_commit_wasm_sysroot_to_the_store_and_restores_it(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

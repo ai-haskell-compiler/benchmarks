@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import statistics
 import subprocess
@@ -60,7 +61,7 @@ def resolve_side(repository: Path, ref: str, cache: Path) -> Side:
         ).strip()
     except subprocess.CalledProcessError as error:
         raise CompareError(f"cannot resolve {ref!r}: {error.output.strip()}") from error
-    return Side(label=ref if ref != sha else sha[:12], sha=sha, worktree=cache / sha[:12], owned=True)
+    return Side(label=ref if ref != sha else sha[:12], sha=sha, worktree=cache / sha, owned=True)
 
 
 def worktree_side(path: Path, compiler: Optional[Path] = None) -> Side:
@@ -161,8 +162,14 @@ def build_side_cells(
     platform_id: str,
     root: Path,
     log: Callable[[str], None],
+    isolated: bool = False,
 ) -> List[Cell]:
-    """Build the compiler of one side, prepare its store, and give its cells."""
+    """Build the compiler of one side, prepare its store, and give its cells.
+
+    With ``isolated``, the cells use copies of the compiler and of a checkout
+    that this command did not make. The paths of the two sides then have the
+    same length, and an edit during the measurement has no effect.
+    """
     timeout = float(config["setup_timeout_seconds"])
     if side.compiler is not None:
         program = side.compiler
@@ -173,12 +180,17 @@ def build_side_cells(
             program = build_compiler(side.worktree, platform_id, compiler_root(root, f"compare-{_side_key(side)}"), timeout).program
         except CompilerDoesNotBuild as error:
             raise CompareError(f"[{side.label}] the compiler does not build:\n{error.detail[-2000:]}") from error
+    checkout = side.worktree
+    if isolated:
+        program = copy_of_compiler(program, root / ".cache" / "compare-compilers" / _side_key(side))
+        if not side.owned:
+            checkout = copy_of_checkout(side.worktree, root / ".cache" / "compare" / _side_key(side))
     store = root / ".cache" / "compare-stores" / _side_key(side)
     # A store that an earlier comparison left has the dependencies of its
     # benchmarks. Each compile must build them, so the store starts empty and
     # each compile starts from the archive of the prepared store.
     shutil.rmtree(store, ignore_errors=True)
-    setup_errors = _prepare_aihc_store(config, platform_id, side.worktree, root, store, timeout, compiler=program)
+    setup_errors = _prepare_aihc_store(config, platform_id, checkout, root, store, timeout, compiler=program)
     for target, detail in setup_errors.items():
         log(f"[{side.label}] runtime for {target} unavailable: {detail.splitlines()[0]}")
     archive = _archive_store(store)
@@ -186,7 +198,7 @@ def build_side_cells(
         config,
         platform_id,
         {"sha": _side_key(side)},
-        side.worktree,
+        checkout,
         root,
         {benchmark["id"]: "compare" for benchmark in config["benchmarks"]},
         aihc_store=store,
@@ -194,6 +206,52 @@ def build_side_cells(
         store_archive=archive,
         compiler=program,
     )
+
+
+def copy_of_compiler(program: Path, directory: Path) -> Path:
+    """Copy the executable of a compiler into ``directory``.
+
+    The two sides then start the compiler in the same way, from paths of the
+    same length. The ``aihc`` of the flake is a shell script that gives a heap
+    limit to the executable, but the ``aihc`` that a developer built is the
+    executable. The copy also stays the same when the developer builds again
+    during the measurement. It keeps the modification time, because ``aihc``
+    remembers its own hash by the path, the size and that time.
+    """
+    with program.open("rb") as stream:
+        script = stream.read(4096)
+    if script.startswith(b"#!"):
+        match = re.search(rb"^exec (/\S+/aihc) ", script, re.MULTILINE)
+        if not match:
+            raise CompareError(f"{program} is a script that does not name the executable of the compiler")
+        program = Path(match.group(1).decode("utf-8"))
+    shutil.rmtree(directory, ignore_errors=True)
+    directory.mkdir(parents=True)
+    copy = directory / "aihc"
+    shutil.copy2(program, copy)
+    return copy
+
+
+def copy_of_checkout(worktree: Path, directory: Path) -> Path:
+    """Copy the files of a checkout that Git tracks or would add.
+
+    A development build of ``aihc`` reads the core libraries and the project
+    file from the checkout that is its working directory, so each side needs
+    its own.
+    """
+    names = subprocess.run(
+        ["git", "-C", str(worktree), "ls-files", "-z", "--cached", "--others", "--exclude-standard"], check=True, stdout=subprocess.PIPE
+    ).stdout.split(b"\0")
+    shutil.rmtree(directory, ignore_errors=True)
+    directory.mkdir(parents=True)
+    for name in sorted({os.fsdecode(name) for name in names if name}):
+        source = worktree / name
+        # A submodule is a directory, and a deleted file stays in the index.
+        if source.is_symlink() or source.is_file():
+            target = directory / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target, follow_symlinks=False)
+    return directory
 
 
 def _side_key(side: Side) -> str:

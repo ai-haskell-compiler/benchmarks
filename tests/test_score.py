@@ -258,12 +258,12 @@ class CompileTests(unittest.TestCase):
             self.assertEqual((second["instructions"], len(commands)), (100, 4))
             self.assertEqual(commands[0][:3], ["compiler", "build", "--offline"])
 
-    def _score(self, root, database, log, instructions=True, fresh=False):
+    def _score(self, root, database, log, instructions=True, fresh=False, label_b="bbbb"):
         """One whole score with fake compilers: B compiles 10% cheaper and runs 20% cheaper."""
         selected = select_score_configuration(CONFIG, benchmarks=["fib"], levels=["O0", "O2"])
         built, compiles, runs = [], [], []
 
-        def build_side_cells(side, config, platform_id, root_, log_):
+        def build_side_cells(side, config, platform_id, root_, log_, isolated):
             built.append(side.label)
             with patch.dict(os.environ, {"AIHC_BENCH_TOOLCHAINS": "/toolchains"}):
                 return build_cells(config, platform_id, {"sha": side.label * 10}, root / side.label, root_, {"fib": "compare"})
@@ -287,7 +287,7 @@ class CompileTests(unittest.TestCase):
                 instructions=cost if instructions else None,
             )
 
-        sides = (Side("aaaa", "a" * 40, root / "aaaa", False), Side("bbbb", None, root / "bbbb", False))
+        sides = (Side("aaaa", "a" * 40, root / "aaaa", False), Side(label_b, None, root / label_b, False))
         with (
             patch("aihc_bench.score.build_side_cells", side_effect=build_side_cells),
             patch("aihc_bench.score.compile_cells", side_effect=AssertionError("the fake compiles")),
@@ -331,6 +331,20 @@ class CompileTests(unittest.TestCase):
             self.assertEqual(built, ["aaaa", "bbbb"])
             database.close()
 
+    def test_paths_of_different_lengths_stop_the_score(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "fib.hs").write_text("main = putStrLn \"ok\"\n")
+            database = Database(root / "state.sqlite3")
+            message = "the paths of the two sides have different lengths"
+            with self.assertRaisesRegex(CompareError, message):
+                self._score(root, database, [], label_b="bbbbb")
+            # A stored side A has the lengths of its paths.
+            self._score(root, database, [])
+            with self.assertRaisesRegex(CompareError, message):
+                self._score(root, database, [], label_b="bbbbb")
+            database.close()
+
     def test_a_side_a_without_instruction_counts_is_not_stored(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -344,7 +358,7 @@ class CompileTests(unittest.TestCase):
             database.close()
 
     def test_baseline_is_complete_needs_an_instruction_count_in_every_sample(self):
-        good = {"status": "ok", "method": MEASUREMENT_METHOD, "compile_samples": [{"instructions": 5}], "samples": [{"instructions": 7}, {"instructions": 8}]}
+        good = {"status": "ok", "method": MEASUREMENT_METHOD, "path_lengths": {"compile command": [8]}, "compile_samples": [{"instructions": 5}], "samples": [{"instructions": 7}, {"instructions": 8}]}
         self.assertTrue(baseline_is_complete(good))
         self.assertFalse(baseline_is_complete(None))
         self.assertFalse(baseline_is_complete(dict(good, status="run_failed")))

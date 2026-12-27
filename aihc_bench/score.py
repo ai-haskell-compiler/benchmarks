@@ -256,19 +256,53 @@ def without_build_cache(cell: Cell) -> Cell:
     return replace(cell, compile_environment={**cell.compile_environment, "AIHC_CACHE": "off"})
 
 
+def path_lengths(cell: Cell) -> Dict[str, List[int]]:
+    """The lengths of all paths that a compile and a run of the cell get."""
+
+    def lengths(values: Iterable[Any]) -> List[int]:
+        return [len(str(value)) for value in values]
+
+    def environment(values: Dict[str, str]) -> List[int]:
+        return lengths(values[name] for name in sorted(values))
+
+    return {
+        "compile command": lengths(cell.compile_command or []),
+        "compile directory": lengths([cell.compile_cwd]),
+        "compile environment": environment(cell.compile_environment),
+        "run command": lengths(cell.run_command or []),
+        "run directory": lengths([cell.run_cwd or ""]),
+        "run environment": environment(cell.run_environment),
+    }
+
+
+def require_equal_path_lengths(key: Key, a: Dict[str, List[int]], b: Dict[str, List[int]]) -> None:
+    """Stop if a path of side A has a different length than that of side B.
+
+    A program does more work for a longer path. Two sides with paths of
+    different lengths then have different costs for the same compiler.
+    """
+    for name in b:
+        if a.get(name) != b[name]:
+            raise CompareError(
+                f"{key[0]} / {key[1]}: the paths of the two sides have different lengths in the {name}: "
+                f"A has {a.get(name)} and B has {b[name]} characters. The counts are not comparable. "
+                "If side A comes from the stored baseline, give --fresh-baseline."
+            )
+
+
 def with_one_thread(cell: Cell) -> Cell:
     """The cell, with a compile on one capability of the runtime.
 
     With ``-N`` the threads of the compiler share their work in a different
     order each time, and idle capabilities retire instructions while they
     look for work. The published compile times keep ``-N``: they are wall
-    times.
+    times. The heap limit is that of the ``aihc`` of the flake.
     """
     command = list(cell.compile_command or [])
     size = len(AIHC_RTS_OPTIONS)
     for index in range(len(command)):
         if command[index : index + size] == AIHC_RTS_OPTIONS:
-            command[index : index + size] = ["+RTS", "-N1", "-RTS"]
+            command[index : index + size] = ["+RTS", "-N1", "-M4G", "-RTS"]
     return replace(cell, compile_command=command or None)
 
 
@@ -299,7 +333,7 @@ def baseline_is_complete(record: Optional[Dict[str, Any]], compiles: int = 1, ru
     sample that has none is not used, and neither is one with fewer compiles
     or runs than this score asks of side B, nor one of another method.
     """
-    if not record or record.get("status") != "ok" or record.get("method") != MEASUREMENT_METHOD:
+    if not record or record.get("status") != "ok" or record.get("method") != MEASUREMENT_METHOD or not record.get("path_lengths"):
         return False
     lists = ((record.get("compile_samples") or [], compiles), (record.get("samples") or [], runs))
     return all(len(samples) >= max(wanted, 1) and all(sample.get("instructions") for sample in samples) for samples, wanted in lists)
@@ -357,7 +391,15 @@ def run_score(
         cells: List[Optional[List[Cell]]] = [None, None]
         for index in active:
             with enter_side(index):
-                cells[index] = [with_one_thread(without_build_cache(cell)) for cell in build_side_cells(sides[index], config, platform_id, root, log)]
+                cells[index] = [
+                    with_one_thread(without_build_cache(cell))
+                    for cell in build_side_cells(sides[index], config, platform_id, root, log, isolated=True)
+                ]
+        lengths = [{(cell.benchmark["id"], cell.configuration["id"]): path_lengths(cell) for cell in side or ()} for side in cells]
+        for key, b in lengths[1].items():
+            a = stored[key]["path_lengths"] if key in stored else lengths[0].get(key)
+            if a is not None:
+                require_equal_path_lengths(key, a, b)
         compiled, compile_samples = compile_interleaved(cells, config, root, compile_rounds, weights, enter_side, stored=stored, log=log)
         runs = run_interleaved(compiled, config, root, rounds, invoke=invoke, log=log)
     finally:
@@ -375,6 +417,7 @@ def run_score(
                 entry["sides"].append(dict(stored[key], stored=True))
                 continue
             side["method"] = MEASUREMENT_METHOD
+            side["path_lengths"] = lengths[index][key]
             side["compile_samples"] = compile_samples[key][index]
             entry["sides"].append(side)
             if index == 0 and baselines is not None and sides[0].sha and key[0] in experiments and baseline_is_complete(side):
