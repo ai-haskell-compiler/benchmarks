@@ -6,7 +6,6 @@ import functools
 import locale as locale_module
 import os
 import resource
-import shutil
 import signal
 import subprocess
 import sys
@@ -252,16 +251,6 @@ def raise_open_files_limit() -> int:
     return soft
 
 
-def read_file(path: str) -> None:
-    """Read a file, so that its data is in the file cache."""
-    try:
-        with open(path, "rb") as handle:
-            while handle.read(1 << 20):
-                pass
-    except OSError:
-        pass  # The command gives the error.
-
-
 def run_command_counted(
     command: Iterable[str],
     cwd: Path,
@@ -281,11 +270,6 @@ def run_command_counted(
     ``run_command`` does.
     """
     argv = list(command)
-    # macOS can remove a part of a large executable from its file cache, also
-    # some seconds after it ran. The kernel then does more work for the page
-    # faults, and the count includes that work: 1.6% of a compile of
-    # ``exact-convex-hull`` at ``-O0``.
-    read_file(shutil.which(argv[0]) or argv[0])
     measured = run_measured(argv, cwd, timeout_seconds, environment_overrides)
     if measured.timed_out:
         raise subprocess.TimeoutExpired(argv, timeout_seconds)

@@ -41,8 +41,13 @@ effect. In all other cases the verdict is ``no difference``.
 from __future__ import annotations
 
 import math
+import mmap
+import os
 import random
+import re
 import statistics
+import subprocess
+import sys
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -322,6 +327,42 @@ def with_one_thread(cell: Cell) -> Cell:
     return replace(cell, compile_command=command or None)
 
 
+def read_compile_inputs(cell: Cell) -> None:
+    """Read the files that a compile of the cell reads, so that they are in the file cache.
+
+    The counts of macOS include the kernel, which does more work for a file
+    that is not in its cache. macOS keeps the data of a limited number of
+    files. When other programs open many files, the files of a compile leave
+    the cache. Only the first side then paid for them: 3% to 7% of a compile
+    of ``rsa-verify`` at ``-O0``. The files are the compiler, the core
+    libraries of the checkout, and the sources of the dependencies.
+
+    macOS also checks the signature of each page of a program when a process
+    first uses the page as code. This check was 2.5% of the same compile. The
+    access through an executable mapping does the check here. macOS permits
+    that mapping only after the program ran.
+    """
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "aihc"
+    paths = [Path((cell.compile_command or [""])[0]), cell.compile_cwd / "core-libs"]
+    source = cell.source_overlay or (cell.source_copy[0] if cell.source_copy else None)
+    if source and (source / "cabal.project.freeze").is_file():
+        for name, version in re.findall(r"any\.(\S+) ==([0-9.]+)", (source / "cabal.project.freeze").read_text(encoding="utf-8")):
+            paths += [cache / "hackage" / f"{name}-{version}", *(cache / "hackage-patched").glob(f"{name}-{version}-*")]
+    for path in paths:
+        for file in [path] if path.is_file() else path.rglob("*"):
+            try:
+                with open(file, "rb") as handle:
+                    while handle.read(1 << 20):
+                        pass
+            except OSError:
+                pass  # A directory or a dead link. The compile gives an error if it matters.
+    if sys.platform == "darwin" and paths[0].is_file():
+        subprocess.run([str(paths[0]), "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        with open(paths[0], "rb") as handle, mmap.mmap(handle.fileno(), 0, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ | mmap.PROT_EXEC) as pages:
+            for offset in range(0, len(pages), mmap.PAGESIZE):
+                pages[offset]
+
+
 def compile_offline(compile_all: Callable[..., List[Tuple[Cell, Dict[str, Any]]]], cell: Cell, root: Path, timeout: float) -> Dict[str, Any]:
     """Compile a cell without the network, and count only that compile.
 
@@ -332,12 +373,14 @@ def compile_offline(compile_all: Callable[..., List[Tuple[Cell, Dict[str, Any]]]
     """
     command = list(cell.compile_command or [])
     offline = replace(cell, compile_command=[*command[:2], "--offline", *command[2:]])
+    read_compile_inputs(cell)
     ((_, outcome),) = compile_all([offline], root, timeout, run=run_command_counted)
     if outcome["status"] != "compile_failed":
         return outcome
     ((_, online),) = compile_all([cell], root, timeout, run=run_command_counted)
     if online["status"] != "compiled":
         return online
+    read_compile_inputs(cell)
     ((_, outcome),) = compile_all([offline], root, timeout, run=run_command_counted)
     return outcome
 
