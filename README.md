@@ -796,6 +796,9 @@ These measures keep the spread of the instruction counts small:
   not count.
 - On Linux, each program runs at fixed addresses, and on macOS each compile
   does. In the other two cases, fixed addresses did not decrease the spread.
+- Before each compile that counts, the command reads the compiler, the core
+  libraries, and the sources of the dependencies. macOS can remove them from
+  the file cache, and the kernel work to get them back is in the count.
 - Each side has a copy of its compiler and of its checkout. The paths of the
   two sides have the same length, because a program does more work for a
   longer path. If a length differs, the command stops with a message.

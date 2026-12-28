@@ -221,6 +221,26 @@ class CompareTests(unittest.TestCase):
             self.assertEqual(len(str(cells[0].compile_cwd)), len(str(cells[1].compile_cwd)))
             self.assertEqual(sorted(path.name for path in cells[1].compile_cwd.iterdir()), [".gitignore", "library"])
 
+    def test_a_store_without_a_core_library_stops_the_score(self):
+        def run(command, cwd, timeout, environment=None):
+            failed = command[1] == "build"
+            return subprocess.CompletedProcess(command, int(failed), "", "first line\nNo space left on device" if failed else "")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            executable = root / "aihc"
+            executable.write_bytes(b"\x7fELF")
+            core = root / "core"
+            core.mkdir()
+            selected = dict(select_configuration(CONFIG, benchmarks=["fib"], profile="O2"), _core_dir=str(core))
+            side = Side("old", "a" * 40, root / "checkout", True, compiler=executable)
+            with (
+                patch.dict(os.environ, {"AIHC_BENCH_TOOLCHAINS": "/toolchains"}),
+                patch("aihc_bench.runner.run_command", side_effect=run),
+                self.assertRaisesRegex(CompareError, "No space left on device"),
+            ):
+                build_side_cells(side, selected, "test-platform", root, lambda _: None, isolated=True)
+
     def test_prepare_side_gives_the_commit_wasm_sysroot_to_the_store_and_restores_it(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
