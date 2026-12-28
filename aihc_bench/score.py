@@ -20,7 +20,12 @@ the change of both.
 
 The cost of a compile and of a run is the instruction count when the machine
 has counters for all samples, and the CPU time otherwise. CPU time has much
-more noise, so the report names the metric that it used.
+more noise, so the report names the metric that it used. The estimate of an
+instruction count is the median of its samples. The estimate of a CPU time is
+the minimum, because other work on the machine only adds to it.
+
+The report also gives the change of the bytes that the runs allocate. This
+number is not a part of the score.
 
 The compiles of the two sides alternate, cell by cell, and so do the runs.
 A bootstrap over the samples gives an interval on the change.
@@ -36,8 +41,13 @@ effect. In all other cases the verdict is ``no difference``.
 from __future__ import annotations
 
 import math
+import mmap
+import os
 import random
+import re
 import statistics
+import subprocess
+import sys
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -46,8 +56,8 @@ from pathlib import Path
 from .compare import CompareError, Side, applied_environment, build_side_cells, side_environment
 from .git_history import create_worktree, remove_worktree
 from .measurement import _sample_record, run_status
-from .process import ProcessMeasurement, run_command_counted, run_measured
-from .runner import Cell, compile_cells
+from .process import ProcessMeasurement, run_command_counted, run_measured_fixed
+from .runner import AIHC_RTS_OPTIONS, Cell, compile_cells
 from .schema import new_run_id, utc_now
 
 BOOTSTRAP_ITERATIONS = 1000
@@ -56,6 +66,12 @@ CONFIDENCE = 0.95
 #: Without it, a pass whose effect is near zero changes level each time that
 #: someone measures it.
 MINIMUM_EFFECT = 0.005
+#: How this version compiles and runs a cell. A stored side A of a different
+#: method has different costs for the same compiler, so it is not used. Add
+#: one when a change moves the costs. Version 1 had no number: it compiled
+#: with ``-N``, it ran the programs at random addresses, and only the first
+#: compile of a cell built the dependencies.
+MEASUREMENT_METHOD = 2
 
 
 @dataclass(frozen=True)
@@ -81,6 +97,16 @@ LEVEL_WEIGHTS: Dict[str, Weights] = {
 #: The cost metrics, best first: (name, sample field).
 COST_METRICS = (("instructions", "instructions"), ("cpu_time", "cpu_time_ns"))
 
+#: How the samples of a cost metric become one number, by sample field.
+ESTIMATES: Dict[str, Callable[[Sequence[float]], float]] = {"instructions": statistics.median, "cpu_time_ns": min, "artifact_bytes": statistics.median}
+
+#: Packages that the score leaves out on macOS. They read thousands of files,
+#: and there the counts include the kernel. A program that only reads the files
+#: of ``aihc-cpp-stackage`` retires 5.85 G instructions, and the benchmark at
+#: ``-O1`` retires 8.2 G. The reads cost 8% to 18% more when the files are not
+#: in the cache.
+FILE_READING_PACKAGES = ("aihc-cpp-stackage", "aihc-parser-stackage")
+
 SCORE_BACKENDS = ("native", "llvm", "wasm")
 
 
@@ -90,12 +116,17 @@ def select_score_configuration(
     benchmarks: Iterable[str] = (),
     levels: Iterable[str] = (),
     backend: str = "native",
+    platform_id: str = "",
 ) -> Dict[str, Any]:
-    """The AIHC configurations of one backend, for the wanted levels and benchmarks."""
+    """The AIHC configurations of one backend, for the wanted levels and benchmarks.
+
+    On macOS, ``left_out`` has the benchmarks of ``FILE_READING_PACKAGES``.
+    """
     wanted_benchmarks = set(benchmarks)
     wanted_levels = set(levels) or set(LEVEL_WEIGHTS)
     selected = dict(config)
     selected["benchmarks"] = [item for item in config["benchmarks"] if not wanted_benchmarks or item["id"] in wanted_benchmarks]
+    selected["left_out"] = []
     selected["configurations"] = [
         item
         for item in config["configurations"]
@@ -114,12 +145,19 @@ def select_score_configuration(
     if ambiguous:
         # One cell for each benchmark and level, or a benchmark would count twice.
         raise CompareError(f"more than one AIHC {backend} configuration for a level: {ambiguous}")
+    if platform_id.endswith("-darwin"):
+        selected["left_out"] = [item["id"] for item in selected["benchmarks"] if item.get("package") in FILE_READING_PACKAGES]
+        selected["benchmarks"] = [item for item in selected["benchmarks"] if item["id"] not in selected["left_out"]]
     if not selected["benchmarks"]:
-        raise CompareError("nothing to score after filtering")
+        reason = f": {', '.join(selected['left_out'])} have no score on macOS, because the counts include the kernel" if selected["left_out"] else ""
+        raise CompareError(f"nothing to score after filtering{reason}")
     return selected
 
 
 Key = Tuple[str, str]
+#: One part of the score of a benchmark: the exponent, the estimate of the
+#: metric, and the samples of side A and side B.
+Term = Tuple[float, Callable[[Sequence[float]], float], List[float], List[float]]
 
 
 def compile_interleaved(
@@ -159,7 +197,7 @@ def compile_interleaved(
             order = [index for index in ((0, 1) if round_number % 2 == 0 else (1, 0)) if not (index == 0 and key in stored)]
             for index in order:
                 with enter_side(index):
-                    ((_, outcome),) = compile_all([keyed[index][key]], root, timeout, run=run_command_counted)
+                    outcome = compile_offline(compile_all, keyed[index][key], root, timeout)
                 last[index][key] = outcome
                 if outcome["status"] == "compiled":
                     samples[key][index].append(
@@ -180,7 +218,7 @@ def run_interleaved(
     config: Dict[str, Any],
     root: Path,
     rounds: int,
-    invoke: Callable[..., ProcessMeasurement] = run_measured,
+    invoke: Callable[..., ProcessMeasurement] = run_measured_fixed,
     log: Callable[[str], None] = print,
 ) -> Dict[Key, List[Optional[Dict[str, Any]]]]:
     """Run every compiled cell ``rounds`` times, the sides in turn for each cell.
@@ -239,14 +277,122 @@ def without_build_cache(cell: Cell) -> Cell:
     return replace(cell, compile_environment={**cell.compile_environment, "AIHC_CACHE": "off"})
 
 
+def path_lengths(cell: Cell) -> Dict[str, List[int]]:
+    """The lengths of all paths that a compile and a run of the cell get."""
+
+    def lengths(values: Iterable[Any]) -> List[int]:
+        return [len(str(value)) for value in values]
+
+    def environment(values: Dict[str, str]) -> List[int]:
+        return lengths(values[name] for name in sorted(values))
+
+    return {
+        "compile command": lengths(cell.compile_command or []),
+        "compile directory": lengths([cell.compile_cwd]),
+        "compile environment": environment(cell.compile_environment),
+        "run command": lengths(cell.run_command or []),
+        "run directory": lengths([cell.run_cwd or ""]),
+        "run environment": environment(cell.run_environment),
+    }
+
+
+def require_equal_path_lengths(key: Key, a: Dict[str, List[int]], b: Dict[str, List[int]]) -> None:
+    """Stop if a path of side A has a different length than that of side B.
+
+    A program does more work for a longer path. Two sides with paths of
+    different lengths then have different costs for the same compiler.
+    """
+    for name in b:
+        if a.get(name) != b[name]:
+            raise CompareError(
+                f"{key[0]} / {key[1]}: the paths of the two sides have different lengths in the {name}: "
+                f"A has {a.get(name)} and B has {b[name]} characters. The counts are not comparable. "
+                "If side A comes from the stored baseline, give --fresh-baseline."
+            )
+
+
+def with_one_thread(cell: Cell) -> Cell:
+    """The cell, with a compile on one capability of the runtime.
+
+    With ``-N`` the threads of the compiler share their work in a different
+    order each time, and idle capabilities retire instructions while they
+    look for work. The published compile times keep ``-N``: they are wall
+    times. The heap limit is that of the ``aihc`` of the flake.
+    """
+    command = list(cell.compile_command or [])
+    size = len(AIHC_RTS_OPTIONS)
+    for index in range(len(command)):
+        if command[index : index + size] == AIHC_RTS_OPTIONS:
+            command[index : index + size] = ["+RTS", "-N1", "-M4G", "-RTS"]
+    return replace(cell, compile_command=command or None)
+
+
+def read_compile_inputs(cell: Cell) -> None:
+    """Read the files that a compile of the cell reads, so that they are in the file cache.
+
+    The counts of macOS include the kernel, which does more work for a file
+    that is not in its cache. macOS keeps the data of a limited number of
+    files. When other programs open many files, the files of a compile leave
+    the cache. Only the first side then paid for them: 3% to 7% of a compile
+    of ``rsa-verify`` at ``-O0``. The files are the compiler, the core
+    libraries of the checkout, and the sources of the dependencies.
+
+    macOS also checks the signature of each page of a program when a process
+    first uses the page as code. This check was 2.5% of the same compile. The
+    access through an executable mapping does the check here. macOS permits
+    that mapping only after the program ran.
+    """
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "aihc"
+    paths = [Path((cell.compile_command or [""])[0]), cell.compile_cwd / "core-libs"]
+    source = cell.source_overlay or (cell.source_copy[0] if cell.source_copy else None)
+    if source and (source / "cabal.project.freeze").is_file():
+        for name, version in re.findall(r"any\.(\S+) ==([0-9.]+)", (source / "cabal.project.freeze").read_text(encoding="utf-8")):
+            paths += [cache / "hackage" / f"{name}-{version}", *(cache / "hackage-patched").glob(f"{name}-{version}-*")]
+    for path in paths:
+        for file in [path] if path.is_file() else path.rglob("*"):
+            try:
+                with open(file, "rb") as handle:
+                    while handle.read(1 << 20):
+                        pass
+            except OSError:
+                pass  # A directory or a dead link. The compile gives an error if it matters.
+    if sys.platform == "darwin" and paths[0].is_file():
+        subprocess.run([str(paths[0]), "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        with open(paths[0], "rb") as handle, mmap.mmap(handle.fileno(), 0, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ | mmap.PROT_EXEC) as pages:
+            for offset in range(0, len(pages), mmap.PAGESIZE):
+                pages[offset]
+
+
+def compile_offline(compile_all: Callable[..., List[Tuple[Cell, Dict[str, Any]]]], cell: Cell, root: Path, timeout: float) -> Dict[str, Any]:
+    """Compile a cell without the network, and count only that compile.
+
+    The first compile of a benchmark on a machine downloads its dependencies.
+    For ``snappy-roundtrip`` at ``-O1``, that compile cost 34% more than the
+    next one. A compile that does not find a package in the cache fails, and
+    then a compile with the network, which does not count, fills the cache.
+    """
+    command = list(cell.compile_command or [])
+    offline = replace(cell, compile_command=[*command[:2], "--offline", *command[2:]])
+    read_compile_inputs(cell)
+    ((_, outcome),) = compile_all([offline], root, timeout, run=run_command_counted)
+    if outcome["status"] != "compile_failed":
+        return outcome
+    ((_, online),) = compile_all([cell], root, timeout, run=run_command_counted)
+    if online["status"] != "compiled":
+        return online
+    read_compile_inputs(cell)
+    ((_, outcome),) = compile_all([offline], root, timeout, run=run_command_counted)
+    return outcome
+
+
 def baseline_is_complete(record: Optional[Dict[str, Any]], compiles: int = 1, runs: int = 1) -> bool:
     """Whether a stored side A can stand in for a new measurement.
 
     Only instruction counts are the same on a later day. A record with a
     sample that has none is not used, and neither is one with fewer compiles
-    or runs than this score asks of side B.
+    or runs than this score asks of side B, nor one of another method.
     """
-    if not record or record.get("status") != "ok":
+    if not record or record.get("status") != "ok" or record.get("method") != MEASUREMENT_METHOD or not record.get("path_lengths"):
         return False
     lists = ((record.get("compile_samples") or [], compiles), (record.get("samples") or [], runs))
     return all(len(samples) >= max(wanted, 1) and all(sample.get("instructions") for sample in samples) for samples, wanted in lists)
@@ -265,7 +411,7 @@ def run_score(
     minimum_effect: float = MINIMUM_EFFECT,
     baselines: Optional[Any] = None,
     experiments: Optional[Dict[str, str]] = None,
-    invoke: Callable[..., ProcessMeasurement] = run_measured,
+    invoke: Callable[..., ProcessMeasurement] = run_measured_fixed,
     log: Callable[[str], None] = print,
 ) -> Dict[str, Any]:
     """Build the compilers, measure the compiles and the runs, and score each level.
@@ -304,7 +450,15 @@ def run_score(
         cells: List[Optional[List[Cell]]] = [None, None]
         for index in active:
             with enter_side(index):
-                cells[index] = [without_build_cache(cell) for cell in build_side_cells(sides[index], config, platform_id, root, log)]
+                cells[index] = [
+                    with_one_thread(without_build_cache(cell))
+                    for cell in build_side_cells(sides[index], config, platform_id, root, log, isolated=True)
+                ]
+        lengths = [{(cell.benchmark["id"], cell.configuration["id"]): path_lengths(cell) for cell in side or ()} for side in cells]
+        for key, b in lengths[1].items():
+            a = stored[key]["path_lengths"] if key in stored else lengths[0].get(key)
+            if a is not None:
+                require_equal_path_lengths(key, a, b)
         compiled, compile_samples = compile_interleaved(cells, config, root, compile_rounds, weights, enter_side, stored=stored, log=log)
         runs = run_interleaved(compiled, config, root, rounds, invoke=invoke, log=log)
     finally:
@@ -321,6 +475,8 @@ def run_score(
             if side is None:
                 entry["sides"].append(dict(stored[key], stored=True))
                 continue
+            side["method"] = MEASUREMENT_METHOD
+            side["path_lengths"] = lengths[index][key]
             side["compile_samples"] = compile_samples[key][index]
             entry["sides"].append(side)
             if index == 0 and baselines is not None and sides[0].sha and key[0] in experiments and baseline_is_complete(side):
@@ -334,6 +490,7 @@ def run_score(
         "rounds": rounds,
         "compile_rounds": compile_rounds,
         "stored_baseline_cells": len(stored),
+        "left_out": config.get("left_out", []),
         "sides": [{"label": side.label, "sha": side.sha, "worktree": str(side.worktree)} for side in sides],
         "results": results,
     }
@@ -405,7 +562,7 @@ def _score_level(
     # For each benchmark and each part of the score: the weight and the
     # samples of the two sides.
     benchmarks: List[Dict[str, Any]] = []
-    parts: List[List[Tuple[float, List[float], List[float]]]] = []
+    parts: List[List[Term]] = []
     broken: List[str] = []
     excluded: List[str] = []
     for entry in entries:
@@ -422,7 +579,7 @@ def _score_level(
             ("size", weight.size, "artifact_bytes", "compile_samples"),
         )
         row: Dict[str, Any] = {"benchmark": entry["benchmark"]}
-        terms: List[Tuple[float, List[float], List[float]]] = []
+        terms: List[Term] = []
         missing = None
         for name, exponent, field, source in columns:
             values = [[sample[field] for sample in side[source] if field and sample.get(field)] for side in entry["sides"]]
@@ -431,12 +588,14 @@ def _score_level(
                 if exponent:
                     missing = name
                 continue
-            row[name] = statistics.median(values[1]) / statistics.median(values[0])
+            estimate = ESTIMATES[field]
+            row[name] = estimate(values[1]) / estimate(values[0])
             if exponent:
-                terms.append((exponent, values[0], values[1]))
+                terms.append((exponent, estimate, values[0], values[1]))
         if missing:
             excluded.append(f"{entry['benchmark']}: no {missing} measurement")
             continue
+        row["allocated"] = _allocation_ratio(entry["sides"])
         row["change"] = math.exp(_log_change(terms)) - 1
         benchmarks.append(row)
         parts.append(terms)
@@ -450,7 +609,7 @@ def _score_level(
         "change": None,
         "interval": None,
     }
-    for name in ("compile", "run", "size"):
+    for name in ("compile", "run", "size", "allocated"):
         ratios = [row[name] for row in benchmarks if row[name] is not None]
         result[name] = _geometric_mean(ratios) - 1 if ratios else None
     if broken:
@@ -464,13 +623,16 @@ def _score_level(
     change = statistics.fmean(_log_change(terms) for terms in parts)
     generator = random.Random(seed)
     resampled = sorted(
-        statistics.fmean(_log_change([(exponent, generator.choices(a, k=len(a)), generator.choices(b, k=len(b))) for exponent, a, b in terms]) for terms in parts)
+        statistics.fmean(_log_change([(exponent, estimate, generator.choices(a, k=len(a)), generator.choices(b, k=len(b))) for exponent, estimate, a, b in terms]) for terms in parts)
         for _ in range(BOOTSTRAP_ITERATIONS)
     )
     lower = resampled[int((1 - CONFIDENCE) / 2 * (len(resampled) - 1))]
     upper = resampled[int((1 + CONFIDENCE) / 2 * (len(resampled) - 1))]
     result["change"] = math.exp(change) - 1
-    result["interval"] = (math.exp(lower) - 1, math.exp(upper) - 1)
+    # One sample has no spread, so an interval over it would say that the
+    # change is exact. Only the minimum effect decides the verdict then.
+    if any(len(a) > 1 or len(b) > 1 for terms in parts for _, _, a, b in terms):
+        result["interval"] = (math.exp(lower) - 1, math.exp(upper) - 1)
     if upper < 0 and result["change"] <= -minimum_effect:
         result["verdict"] = "better"
     elif lower > 0 and result["change"] >= minimum_effect:
@@ -480,8 +642,16 @@ def _score_level(
     return result
 
 
-def _log_change(terms: List[Tuple[float, List[float], List[float]]]) -> float:
-    return sum(exponent * math.log(statistics.median(b) / statistics.median(a)) for exponent, a, b in terms)
+def _log_change(terms: List[Term]) -> float:
+    return sum(exponent * math.log(estimate(b) / estimate(a)) for exponent, estimate, a, b in terms)
+
+
+def _allocation_ratio(sides: Sequence[Dict[str, Any]]) -> Optional[float]:
+    """The change of the bytes that one run allocates, or ``None`` without them."""
+    values = [[sample["allocated_bytes"] for sample in side["samples"] if sample.get("allocated_bytes")] for side in sides]
+    if not values[0] or not values[1]:
+        return None
+    return statistics.median(values[1]) / statistics.median(values[0])
 
 
 def _geometric_mean(ratios: List[float]) -> float:
@@ -510,27 +680,29 @@ def format_score(report: Dict[str, Any], markdown: bool = False) -> str:
     lines = [
         f"A = {names[0]}, B = {names[1]}. Each change is B relative to A. A lower score is better.",
         f"Compile cost: {score['compile_metric'] or 'not measured'}, {report['compile_rounds']} rounds. "
-        f"Run cost: {score['run_metric'] or 'not measured'}, {report['rounds']} rounds. Size: stripped artifact.",
+        f"Run cost: {score['run_metric'] or 'not measured'}, {report['rounds']} rounds. Size: stripped artifact. Allocated: bytes of one run, not in the score.",
     ]
     if report.get("stored_baseline_cells"):
         lines.append(f"Side A: {report['stored_baseline_cells']} of {len(report['results'])} cells come from the stored baseline of an earlier run.")
+    if report.get("left_out"):
+        lines.append(f"Left out on macOS, because the counts include the kernel: {', '.join(report['left_out'])}.")
     if "cpu_time" in (score["compile_metric"], score["run_metric"]):
         lines.append("This machine gave no instruction counts. CPU time has more noise, so small changes get no verdict.")
-    lines.append(f"A verdict needs a change of at least {score['minimum_effect'] * 100:g}% and a 95% interval that excludes zero.")
+    lines.append(f"A verdict needs a change of at least {score['minimum_effect'] * 100:g}% and a 95% interval that excludes zero. One sample has no interval.")
     lines.append("")
     if markdown:
-        lines.append("| Level | Weights | Benchmarks | Compile | Run | Size | Score | 95% interval | Verdict for B |")
-        lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
+        lines.append("| Level | Weights | Benchmarks | Compile | Run | Size | Allocated | Score | 95% interval | Verdict for B |")
+        lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
     for level in score["levels"]:
         verdict = level["verdict"] + (f" ({level['reason']})" if level.get("reason") else "")
         if markdown:
             lines.append(
                 f"| `-{level['level']}` | {_weights(level['weights'])} | {len(level['benchmarks'])} | {_percent(level['compile'])} | {_percent(level['run'])} | "
-                f"{_percent(level['size'])} | {_percent(level['change'])} | {_interval(level['interval'])} | {verdict} |"
+                f"{_percent(level['size'])} | {_percent(level['allocated'])} | {_percent(level['change'])} | {_interval(level['interval'])} | {verdict} |"
             )
         else:
             lines.append(f"-{level['level']}  ({_weights(level['weights'])}; {len(level['benchmarks'])} benchmarks)")
-            lines.append(f"  compile {_percent(level['compile'])}   run {_percent(level['run'])}   size {_percent(level['size'])}")
+            lines.append(f"  compile {_percent(level['compile'])}   run {_percent(level['run'])}   size {_percent(level['size'])}   allocated {_percent(level['allocated'])}")
             lines.append(f"  score   {_percent(level['change'])}   95% interval {_interval(level['interval'])}")
             lines.append(f"  verdict for B: {verdict}")
     problems = [(level["level"], kind, item) for level in score["levels"] for kind in ("broken", "excluded") for item in level[kind]]
@@ -540,14 +712,14 @@ def format_score(report: Dict[str, Any], markdown: bool = False) -> str:
         lines.extend(f"- `-{level}` {item} ({'B only' if kind == 'broken' else 'not counted'})" for level, kind, item in problems)
     lines.append("")
     if markdown:
-        lines.append("| Level | Benchmark | Compile | Run | Size | Score |")
-        lines.append("| --- | --- | ---: | ---: | ---: | ---: |")
+        lines.append("| Level | Benchmark | Compile | Run | Size | Allocated | Score |")
+        lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: |")
     for level in score["levels"]:
         for row in level["benchmarks"]:
-            cells = (_percent(None if row[name] is None else row[name] - 1) for name in ("compile", "run", "size"))
+            cells = (_percent(None if row[name] is None else row[name] - 1) for name in ("compile", "run", "size", "allocated"))
             if markdown:
                 lines.append(f"| `-{level['level']}` | {row['benchmark']} | {' | '.join(cells)} | {_percent(row['change'])} |")
             else:
-                compile_change, run_change, size_change = cells
-                lines.append(f"  -{level['level']} {row['benchmark']:28} compile {compile_change:>9}  run {run_change:>9}  size {size_change:>9}  score {_percent(row['change']):>9}")
+                compile_change, run_change, size_change, allocated_change = cells
+                lines.append(f"  -{level['level']} {row['benchmark']:28} compile {compile_change:>9}  run {run_change:>9}  size {size_change:>9}  allocated {allocated_change:>9}  score {_percent(row['change']):>9}")
     return "\n".join(lines)

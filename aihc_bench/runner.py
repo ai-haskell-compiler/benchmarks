@@ -1342,6 +1342,7 @@ def _prepare_aihc_store(
     timeout_seconds: float,
     *,
     compiler: Path,
+    missing: Optional[List[str]] = None,
 ) -> Dict[str, str]:
     """Prepare runtimes, the core libraries and the core package, per build.
 
@@ -1356,11 +1357,12 @@ def _prepare_aihc_store(
 
     Returns setup errors keyed by target. A target whose runtime or library
     preparation fails does not affect the others, so a missing Wasm sysroot
-    leaves the native and LLVM configurations measurable.
+    leaves the native and LLVM configurations measurable. The errors of core
+    libraries that the store does not have go to ``missing``: the timed
+    compiles then build these libraries, and their cost is not comparable.
     """
     builds = _configured_aihc_builds(config, platform_id)
     errors: Dict[str, str] = {}
-    setup_notes: Dict[str, List[str]] = {}
     if not builds:
         return errors
 
@@ -1422,7 +1424,8 @@ def _prepare_aihc_store(
             if error:
                 # The timed compile builds it instead, as it did before this
                 # was prepared: slower and not comparable, but measurable.
-                setup_notes.setdefault(target, []).append(error.splitlines()[0])
+                if missing is not None:
+                    missing.append(error)
     core_package = config.get("_core_dir")
     for target, garbage_collector, optimization, environment in builds:
         if target in errors or not core_package:
@@ -1434,7 +1437,8 @@ def _prepare_aihc_store(
             # As above: the benchmarks then build the core libraries they
             # use inside the timed compile.
             print(f"warning: {error.splitlines()[0]}", file=sys.stderr)
-            setup_notes.setdefault(target, []).append(error.splitlines()[0])
+            if missing is not None:
+                missing.append(error)
     return errors
 
 

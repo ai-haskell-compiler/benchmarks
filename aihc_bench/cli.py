@@ -112,12 +112,12 @@ def _dispatch(
             raise ValueError("--worktree replaces the second commit; give one or the other")
         if arguments.compiler and not arguments.worktree:
             raise ValueError("--compiler needs --worktree, the checkout that the compiler comes from")
-        # Instruction counts repeat, so two samples show their spread and a
-        # stored baseline is as good as a new one. CPU time needs more
-        # samples, and both sides in the same minutes.
+        # Instruction counts repeat, so one sample is sufficient and a stored
+        # baseline is as good as a new one. CPU time needs more samples, and
+        # both sides in the same minutes.
         counted = not counters.probe().startswith("unavailable")
-        rounds = arguments.rounds or (2 if counted else 5)
-        compile_rounds = arguments.compile_rounds or (2 if counted else 3)
+        rounds = arguments.rounds or (1 if counted else 5)
+        compile_rounds = arguments.compile_rounds or (1 if counted else 3)
         if rounds < 1 or compile_rounds < 1:
             raise ValueError("--rounds and --compile-rounds must be at least 1")
         cache = root / ".cache" / "compare"
@@ -126,7 +126,7 @@ def _dispatch(
             side_b = worktree_side(Path(arguments.worktree), Path(arguments.compiler) if arguments.compiler else None)
         else:
             side_b = resolve_side(repository, arguments.b, cache)
-        selected = select_score_configuration(config, benchmarks=arguments.bench, levels=arguments.level, backend=arguments.backend)
+        selected = select_score_configuration(config, benchmarks=arguments.bench, levels=arguments.level, backend=arguments.backend, platform_id=platform_id)
         report = run_score(
             config=selected,
             platform_id=platform_id,
@@ -142,7 +142,7 @@ def _dispatch(
         )
         database.record_adhoc(report)
         if arguments.json:
-            print(json.dumps({key: report[key] for key in ("id", "created_at", "platform", "rounds", "compile_rounds", "stored_baseline_cells", "sides", "score")}, indent=2))
+            print(json.dumps({key: report[key] for key in ("id", "created_at", "platform", "rounds", "compile_rounds", "stored_baseline_cells", "left_out", "sides", "score")}, indent=2))
         else:
             print(format_score(report, markdown=arguments.markdown))
         return
@@ -602,8 +602,8 @@ def _parser() -> argparse.ArgumentParser:
     score.add_argument("--backend", choices=list(SCORE_BACKENDS), default="native")
     score.add_argument("--compiler", metavar="PATH", help="an aihc executable already built from the --worktree checkout; without it, Nix builds side B")
     score.add_argument("--fresh-baseline", action="store_true", help="measure side A again and do not use or keep a stored baseline")
-    score.add_argument("--rounds", type=int, default=0, help="runs of each program by each side; default 2 with instruction counters, 5 without")
-    score.add_argument("--compile-rounds", type=int, default=0, help="compiles of each program by each side, for a level that weighs the compile; default 2 with instruction counters, 3 without")
+    score.add_argument("--rounds", type=int, default=0, help="runs of each program by each side; default 1 with instruction counters, 5 without")
+    score.add_argument("--compile-rounds", type=int, default=0, help="compiles of each program by each side, for a level that weighs the compile; default 1 with instruction counters, 3 without")
     score.add_argument("--minimum-effect", type=float, default=MINIMUM_EFFECT * 100, metavar="PERCENT", help="smallest change of a score that gives a verdict")
     score.add_argument("--markdown", action="store_true", help="print Markdown tables")
     score.add_argument("--json", action="store_true", help="print the score as JSON")

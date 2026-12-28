@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import functools
 import locale as locale_module
 import os
@@ -11,7 +13,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, Iterable, Optional
+from typing import Any, Callable, Dict, Iterable, Iterator, Optional
 
 from . import counters
 from .stats import StatsError, read_stats_file
@@ -75,6 +77,38 @@ def _base_environment() -> Dict[str, str]:
     environment["LC_ALL"] = utf8_locale() or "C.UTF-8"
     return environment
 
+
+
+#: ``ADDR_NO_RANDOMIZE`` of ``personality(2)``, and the argument that only asks.
+_ADDR_NO_RANDOMIZE = 0x0040000
+_PERSONALITY_QUERY = 0xFFFFFFFF
+
+
+@contextlib.contextmanager
+def fixed_address_layout() -> Iterator[None]:
+    """Give each process that starts in this block the same address layout.
+
+    Linux puts the stack, the heap and the libraries at random addresses, and
+    the instruction count of a program changes with them by up to 0.25%. With
+    a fixed layout, two runs of a program retire the same number to one part
+    in a million. A child inherits the personality of the runner, so the
+    runner sets its own and puts it back.
+
+    This does nothing on macOS, where it did not decrease the spread, and in
+    a container that does not permit the call.
+    """
+    if not sys.platform.startswith("linux"):
+        yield
+        return
+    personality = ctypes.CDLL(None, use_errno=True).personality
+    personality.argtypes = [ctypes.c_ulong]
+    previous = personality(_PERSONALITY_QUERY)
+    changed = previous != -1 and personality(previous | _ADDR_NO_RANDOMIZE) != -1
+    try:
+        yield
+    finally:
+        if changed:
+            personality(previous)
 
 
 def run_measured(
@@ -248,6 +282,12 @@ def run_command_counted(
     completed.cpu_time_ns = measured.cpu_time_ns  # type: ignore[attr-defined]
     completed.instructions = measured.instructions  # type: ignore[attr-defined]
     return completed
+
+
+def run_measured_fixed(*arguments: Any, **options: Any) -> ProcessMeasurement:
+    """``run_measured`` with a fixed address layout, for the runs of ``score``."""
+    with fixed_address_layout():
+        return run_measured(*arguments, **options)
 
 
 def run_command(

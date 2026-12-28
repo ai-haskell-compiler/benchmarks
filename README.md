@@ -777,10 +777,38 @@ It measures the way `compare` does, with these differences. The compiles
 are measured as well as the runs: every cell of a level that weighs the
 compile is compiled `--compile-rounds` times by each side, the sides taking
 turns and swapping who goes first each round, and each compile starts from
-the prepared store like a published one. Costs are instruction counts when
-the machine has counters for every sample and CPU time otherwise; CPU time
-is much noisier, and the report says which one it used. Only the AIHC
+the prepared store like a published one, so each one builds the dependencies.
+Costs are instruction counts when the machine has counters for every sample
+and CPU time otherwise; CPU time is much noisier, and the report says which
+one it used. The estimate of an instruction count is the median of its
+samples, and the estimate of a CPU time is the minimum. Only the AIHC
 configurations of one backend take part (`--backend`, native by default).
+The report also has the change of the bytes that one run allocates, which is
+not a part of the score.
+
+These measures keep the spread of the instruction counts small:
+
+- The compiler runs with `+RTS -N1`. With `-N`, the threads of the compiler
+  share their work in a different order each time. A published compile keeps
+  `-N`, because it is a wall time.
+- A compile that counts runs with `--offline`. If a package is not in the
+  cache of `aihc`, one more compile with the network fills the cache and does
+  not count.
+- On Linux, each program runs at fixed addresses. macOS does not need this.
+- Before each compile that counts, the command reads the compiler, the core
+  libraries, and the sources of the dependencies. macOS can remove them from
+  the file cache, and the kernel work to get them back is in the count.
+- Each side has a copy of its compiler and of its checkout. The paths of the
+  two sides have the same length, because a program does more work for a
+  longer path. If a length differs, the command stops with a message.
+
+On macOS, the score leaves out `aihc-cpp-stackage` and
+`aihc-parser-stackage`. They read thousands of files, so most of what they
+cost there is work of the kernel.
+
+The counts on Linux are of user mode only. macOS has no counter of user mode
+only: `ri_instructions` includes the kernel, and no other field of
+`proc_pid_rusage` separates them.
 
 It is built to be run after every change to a pass, so it does no work it
 can avoid:
@@ -791,10 +819,13 @@ can avoid:
   `score` against the same commit measures side B only, and does not build
   side A's compiler at all. `--fresh-baseline` measures it again. A machine
   without counters never uses a stored baseline, since CPU time is only
-  comparable between runs made in the same minutes.
-- With counters each side compiles and runs every cell twice, which is
-  enough to see the spread; without them it takes three compiles and five
-  runs.
+  comparable between runs made in the same minutes. A baseline of a different
+  measurement method (`MEASUREMENT_METHOD` in `aihc_bench/score.py`) is not
+  used either.
+- With counters each side compiles every cell once and runs it once, after a
+  warm-up run; without them it takes three compiles and five runs. One sample
+  shows no spread, so only `--minimum-effect` separates a change from the
+  noise. `--rounds` and `--compile-rounds` take more samples.
 - A level that gives the compile no weight compiles each cell once.
 - `--compiler PATH` takes an `aihc` already built from the `--worktree`
   checkout, such as an incremental build, in place of a Nix build of side B.

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from aihc_bench import counters
 from aihc_bench.counters import CounterSession
-from aihc_bench.process import remove_stale_cabal_semaphores, run_command, run_measured, utf8_locale
+from aihc_bench.process import remove_stale_cabal_semaphores, run_command, run_measured, run_measured_fixed, utf8_locale
 
 
 @unittest.skipUnless(hasattr(__import__("os"), "wait4"), "wait4 is required")
@@ -55,6 +55,14 @@ class ProcessTests(unittest.TestCase):
         self.assertGreater(small.instructions, 0)
         self.assertGreater(small.cycles, 0)
         self.assertGreater(large.instructions, small.instructions + 10_000_000)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "only Linux has the personality call")
+    def test_a_fixed_run_has_the_same_addresses_each_time(self):
+        command = [sys.executable, "-c", "print([line.split()[0] for line in open('/proc/self/maps') if '[stack]' in line])"]
+        fixed = {run_measured_fixed(command, Path("."), 10).stdout for _ in range(4)}
+        self.assertEqual(len(fixed), 1)
+        # The runner has its own setting back.
+        self.assertGreater(len({run_measured(command, Path("."), 10).stdout for _ in range(4)}), 1)
 
     def test_reads_stats_written_by_the_process_and_removes_the_file(self):
         with tempfile.TemporaryDirectory() as directory:
