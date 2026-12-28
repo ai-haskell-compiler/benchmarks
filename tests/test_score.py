@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,7 +13,7 @@ from functools import partial
 from aihc_bench.compare import CompareError, Side
 from aihc_bench.database import Database
 from aihc_bench.process import ProcessMeasurement, run_command_counted
-from aihc_bench.runner import build_cells, compile_cells
+from aihc_bench.runner import build_cells, compile_cells, with_own_store
 from aihc_bench.score import (
     LEVEL_WEIGHTS,
     MEASUREMENT_METHOD,
@@ -256,6 +257,29 @@ class CompileTests(unittest.TestCase):
         self.assertEqual(compiled[1][("fib", "aihc-native-O0")][1]["status"], "compile_failed")
         self.assertEqual(samples[("fib", "aihc-native-O0")][1], [])
 
+    def test_compiles_at_the_same_time_each_start_from_the_prepared_store(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            selected, sides = self._cells(root)
+            # A compiler that shows its store, installs a dependency, and fails.
+            script = root / "compiler.sh"
+            script.write_text('for store; do :; done; ls "$store" >&2; touch "$store/dependency"; exit 1\n')
+            prepared = root / "store"
+            prepared.mkdir()
+            (prepared / "aihc-base").write_text("core")
+            isolated = [
+                [
+                    with_own_store(replace(cell, compile_command=["/bin/sh", str(script), str(prepared)], compile_cwd=root), prepared, root / "cells" / f"{index}-{cell.configuration['id']}")
+                    for cell in cells
+                ]
+                for index, cells in enumerate(sides)
+            ]
+            compiled, _ = compile_interleaved(isolated, selected, root, 1, LEVEL_WEIGHTS, lambda _: contextlib.nullcontext(), jobs=3, log=lambda _: None)
+            left = list((root / "cells").iterdir()), sorted(path.name for path in prepared.iterdir())
+
+        self.assertEqual([outcome["stderr"] for side in compiled for _, outcome in side.values()], ["aihc-base\n"] * 4)
+        self.assertEqual(left, ([], ["aihc-base"]))
+
     def test_only_a_compile_without_the_network_counts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -277,9 +301,10 @@ class CompileTests(unittest.TestCase):
             self.assertEqual((second["instructions"], len(commands)), (100, 4))
             self.assertEqual(commands[0][:3], ["compiler", "build", "--offline"])
 
-    def _score(self, root, database, log, instructions=True, fresh=False, label_b="bbbb"):
+    def _score(self, root, database, log, instructions=True, fresh=False, label_b="bbbb", platform="test-platform"):
         """One whole score with fake compilers: B compiles 10% cheaper and runs 20% cheaper."""
         selected = select_score_configuration(CONFIG, benchmarks=["fib"], levels=["O0", "O2"])
+        selected["platforms"] = {platform: CONFIG["platforms"]["test-platform"]}
         built, compiles, runs = [], [], []
 
         def build_side_cells(side, config, platform_id, root_, log_, isolated):
@@ -314,7 +339,7 @@ class CompileTests(unittest.TestCase):
             patch("aihc_bench.score.compile_interleaved", side_effect=partial(compile_interleaved, compile_all=compile_all)),
         ):
             report = run_score(
-                config=selected, platform_id="test-platform", root=root, aihc_repository=root, sides=sides, rounds=2, compile_rounds=2,
+                config=selected, platform_id=platform, root=root, aihc_repository=root, sides=sides, rounds=2, compile_rounds=2,
                 baselines=None if fresh else database, experiments={"fib": "fib-experiment"}, invoke=invoke, log=log.append,
             )
         return report, built, compiles, runs
@@ -349,6 +374,18 @@ class CompileTests(unittest.TestCase):
             _, built, _, _ = self._score(root, database, log, fresh=True)
             self.assertEqual(built, ["aaaa", "bbbb"])
             database.close()
+
+    def test_a_stored_baseline_needs_a_larger_change_on_macos(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "fib.hs").write_text("main = putStrLn \"ok\"\n")
+            database = Database(root / "state.sqlite3")
+            effects = [
+                self._score(root, database, [], platform=platform)[0]["score"]["minimum_effect"]
+                for platform in ("aarch64-darwin", "aarch64-darwin", "x86_64-linux", "x86_64-linux")
+            ]
+            database.close()
+        self.assertEqual(effects, [0.005, 0.02, 0.005, 0.005])
 
     def test_paths_of_different_lengths_stop_the_score(self):
         with tempfile.TemporaryDirectory() as directory:

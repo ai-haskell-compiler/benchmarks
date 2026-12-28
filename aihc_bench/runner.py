@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import os
 import re
@@ -62,6 +63,10 @@ class Cell:
     #: that what an earlier cell installed is not already there; see
     #: ``_archive_store``.
     store_archive: Optional[Path] = None
+    #: In place of ``store_archive``, a prepared store and the path of the
+    #: copy of it that only this cell uses (source, copy); see
+    #: ``with_own_store``.
+    store_copy: Optional[Tuple[Path, Path]] = None
     #: The benchmark directory an AIHC cell compiles is a scratch copy made
     #: just before the timed compile (source, copy); see ``compile_cells``.
     source_copy: Optional[Tuple[Path, Path]] = None
@@ -1080,6 +1085,9 @@ def _restore_store(cell: Cell) -> None:
     A store records absolute paths, so it is restored to the very path it was
     built at rather than copied per cell.
     """
+    if cell.store_copy:
+        clone_store(*cell.store_copy)
+        return
     if not cell.store_archive or not cell.store_archive.is_file():
         return
     store = cell.store_archive.with_name(cell.store_archive.name[: -len("-prepared.tar")])
@@ -1093,6 +1101,32 @@ def _restore_store(cell: Cell) -> None:
             tar.extractall(store, filter="fully_trusted")
         else:
             tar.extractall(store)
+
+
+def with_own_store(cell: Cell, prepared: Path, copy: Path) -> Cell:
+    """The cell, with a compile that starts from its own copy of ``prepared``.
+
+    Cells that share one store must compile one after the other. With a store
+    for each cell, several can compile at the same time. The only absolute
+    paths in a store are its roots, which the compiler writes again.
+    """
+    command = [part.replace(str(prepared), str(copy)) for part in cell.compile_command] if cell.compile_command else None
+    environment = {name: value.replace(str(prepared), str(copy)) for name, value in cell.compile_environment.items()}
+    return replace(cell, compile_command=command, compile_environment=environment, store_archive=None, store_copy=(prepared, copy))
+
+
+def clone_store(prepared: Path, copy: Path) -> None:
+    """Copy a store, without a second copy of its disk blocks where the file system can do that."""
+    shutil.rmtree(copy, ignore_errors=True)
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "darwin":
+        # One call clones the whole tree in 0.1 s. `cp -c` clones each of its
+        # 9,000 files on its own and takes 4 s.
+        if ctypes.CDLL(None, use_errno=True).clonefile(os.fsencode(prepared), os.fsencode(copy), 0) == 0:
+            return
+        shutil.copytree(prepared, copy, symlinks=True)
+    else:
+        subprocess.run(["cp", "-R", "--reflink=auto", str(prepared), str(copy)], check=True)
 
 
 def strip_command(artifact: Path) -> Tuple[List[str], Optional[Path]]:
