@@ -10,8 +10,7 @@ of the compiler revision being measured.
 Both depend on **Hackage `aihc-parser-5.0.0.0`**. Their Cabal bounds and freeze
 files pin the parser release, and `aihc.lock` records it as `hackage` and
 the selected Git libraries as `local` on macOS ARM64, Linux x86-64 and WASI
-wasm32. LLVM uses the host platform's plan. Git fetching and source staging
-happen before the compilation timer; compilation of the libraries is timed.
+wasm32. Git fetching and source staging happen before the compile.
 
 ## Real package inputs
 
@@ -108,31 +107,28 @@ incomplete constructor coverage is a compilation error.
 
 The runner passes the corpus directory, profile and backend.
 `workloads.json` specifies the module prefix, sweep count and reference
-output for all 24 frontend cells; the corpus builder turns it into
+output for all 16 frontend cells; the corpus builder turns it into
 `workloads.tsv`.
 
 The target is approximately **0.5 seconds of AIHC process runtime**. On
 2026-11-25 (AIHC `3b5102082`, Apple M4 Pro, CPU seconds) even the 14-module
-minimum exceeded it in all but two cells:
+minimum exceeded it in all but one cell:
 
 | Prefix of 14 | O0 | O1 | O2 | Os |
 | --- | ---: | ---: | ---: | ---: |
 | resolve native | 4.5 | 0.50 | 0.33 | 1.1 |
-| resolve LLVM | 14.5 | 0.51 | 0.30 | 1.0 |
 | resolve Wasm | 43 | 4.9 | 0.83 | 9.3 |
 | tc native | 28 | 2.3 | 1.7 | 8.1 |
-| tc LLVM | 102 | 2.2 | 1.8 | 8.3 |
 | tc Wasm | 163 | 12 | 5.6 | 44 |
 
-Resolve native `O2` therefore processes 130 modules and resolve LLVM `O2`
-105; every other cell processes the 14-module minimum, once. The `O0` type
-checker cells under LLVM and Wasm still take longer than the 120-second
-process timeout on that machine and are expected to time out until the
-compiler's `-O0` code gets faster. Until 2026-11-25 every cell processed
-the full real `Prelude` and its closure (139 to 156 modules), which took up
-to a minute natively at `O0` and timed out under LLVM and Wasm. Timings
-across differing prefixes are not comparable; GHC and AIHC use the same
-prefix within a cell.
+Resolve native `O2` therefore processes 130 modules; every other cell processes
+the 14-module minimum, once. The `O0` type checker cells under Wasm still take
+longer than the 120-second process timeout on that machine and are expected to
+time out until the compiler's `-O0` code gets faster. Until 2026-11-25 every
+cell processed the full real `Prelude` and its closure (139 to 156 modules),
+which took up to a minute natively at `O0` and timed out under Wasm. Timings
+across differing prefixes are not comparable; GHC and AIHC use the same prefix
+within a cell.
 
 ## Running and recalibrating
 

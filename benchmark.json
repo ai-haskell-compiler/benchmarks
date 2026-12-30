@@ -6,7 +6,7 @@
   "commit_budget_seconds": 3600,
   "aihc_since": "2026-10-01",
   "aihc_compiler_marker": "bin/aihc/aihc.cabal",
-  "optimization_note": "GHC uses -O0, -O1 and -O2; its Os profile builds with -O1 because GHC has no size level. The level, and the backend flag, reach every package cabal builds through a 'package *' stanza: cabal's command-line -O and --ghc-options cover local packages only, so before that the Hackage dependencies were compiled at -O1 through the native backend in every profile and configuration. The boot libraries GHC ships compiled at its own release's level (text, bytestring, containers, ...) are rebuilt from source at the shipped version and the profile's level, so both compilers apply the profile to their libraries; base, ghc-prim, ghc-internal, ghc-bignum, rts, template-haskell and what they depend on are wired into the compiler and stay as shipped. Both compilers are timed installing a benchmark's dependencies except the core libraries: the packages core/ depends on (text, binary, containers, vector, ...) are built once into each compiler's store before the clock starts, beside the compilers' own core libraries (GHC's wired-in packages, AIHC's aihc-base). A benchmark is timed compiling its own code and its other dependencies. AIHC passes the matching -O flag to aihc build, where -O2 and -Os also compile the whole program at once. Every artifact is stripped after compilation (llvm-strip for native binaries, wasm-tools strip --all for Wasm) before its size is recorded.",
+  "optimization_note": "GHC uses -O0, -O1 and -O2; its Os profile builds with -O1 because GHC has no size level. The level reaches every package cabal builds through a 'package *' stanza: cabal's command-line -O and --ghc-options cover local packages only, so before that the Hackage dependencies were compiled at -O1 in every profile. The boot libraries GHC ships compiled at its own release's level (text, bytestring, containers, ...) are rebuilt from source at the shipped version and the profile's level, so both compilers apply the profile to their libraries; base, ghc-prim, ghc-internal, ghc-bignum, rts, template-haskell and what they depend on are wired into the compiler and stay as shipped. AIHC passes the matching -O flag to aihc build, where -O2 and -Os also compile the whole program at once. Every artifact is stripped after compilation (llvm-strip for native binaries, wasm-tools strip --all for Wasm) before its size is recorded.",
   "reference": {
     "platform": "aarch64-darwin",
     "compiler": "aihc",
@@ -16,7 +16,7 @@
   "measurement": {
     "runs": 5,
     "process_timeout_seconds": 20,
-    "compile_timeout_seconds": 600
+    "compile_timeout_seconds": 1800
   },
   "setup_timeout_seconds": 1800,
   "core_libraries": "core",
@@ -186,8 +186,7 @@
         }
       ],
       "expected_stdout": "ok\n",
-      "process_timeout_seconds": 120,
-      "compile_timeout_seconds": 1800
+      "process_timeout_seconds": 120
     }
   ],
   "configurations": [
@@ -214,7 +213,7 @@
         "-o",
         "{artifact_dir}",
         "+RTS",
-        "-N",
+        "-N{threads}",
         "-RTS"
       ],
       "run": [
@@ -245,7 +244,7 @@
         "-o",
         "{artifact_dir}",
         "+RTS",
-        "-N",
+        "-N{threads}",
         "-RTS"
       ],
       "precompile": [
@@ -277,36 +276,6 @@
       ]
     },
     {
-      "id": "aihc-llvm-semispace-O2",
-      "compiler_family": "aihc",
-      "compiler_version": "commit",
-      "compiler_variant": "default",
-      "backend": "llvm",
-      "gc": "semispace",
-      "optimization": "O2",
-      "aihc_target": "llvm",
-      "artifact_suffix": "",
-      "runtime_stats": "aihc",
-      "compile": [
-        "{aihc}",
-        "build",
-        "{source}",
-        "--target",
-        "llvm",
-        "--gc",
-        "semispace",
-        "-O2",
-        "-o",
-        "{artifact_dir}",
-        "+RTS",
-        "-N",
-        "-RTS"
-      ],
-      "run": [
-        "{artifact}"
-      ]
-    },
-    {
       "id": "aihc-native-semispace-O0",
       "compiler_family": "aihc",
       "compiler_version": "commit",
@@ -329,7 +298,7 @@
         "-o",
         "{artifact_dir}",
         "+RTS",
-        "-N",
+        "-N{threads}",
         "-RTS"
       ],
       "run": [
@@ -360,7 +329,7 @@
         "-o",
         "{artifact_dir}",
         "+RTS",
-        "-N",
+        "-N{threads}",
         "-RTS"
       ],
       "precompile": [
@@ -392,36 +361,6 @@
       ]
     },
     {
-      "id": "aihc-llvm-semispace-O0",
-      "compiler_family": "aihc",
-      "compiler_version": "commit",
-      "compiler_variant": "default",
-      "backend": "llvm",
-      "gc": "semispace",
-      "optimization": "O0",
-      "aihc_target": "llvm",
-      "artifact_suffix": "",
-      "runtime_stats": "aihc",
-      "compile": [
-        "{aihc}",
-        "build",
-        "{source}",
-        "--target",
-        "llvm",
-        "--gc",
-        "semispace",
-        "-O0",
-        "-o",
-        "{artifact_dir}",
-        "+RTS",
-        "-N",
-        "-RTS"
-      ],
-      "run": [
-        "{artifact}"
-      ]
-    },
-    {
       "id": "ghc-9.14.1-native-O2",
       "compiler_family": "ghc",
       "compiler_version": "9.14.1",
@@ -444,46 +383,11 @@
         "{package}",
         "--ghc",
         "{toolchains}/bin/ghc-9.14.1",
+        "--jobs",
+        "{threads}",
         "--optimization",
         "O2",
         "--ghc-option=-fasm",
-        "--ghc-option=-rtsopts"
-      ],
-      "run": [
-        "{artifact}",
-        "+RTS",
-        "-t{stats_file}",
-        "--machine-readable",
-        "-RTS"
-      ],
-      "baseline": true
-    },
-    {
-      "id": "ghc-9.14.1-llvm-O2",
-      "compiler_family": "ghc",
-      "compiler_version": "9.14.1",
-      "compiler_variant": "gmp",
-      "backend": "llvm",
-      "gc": "ghc-rts",
-      "optimization": "O2",
-      "artifact_suffix": "",
-      "runtime_stats": "ghc",
-      "compile": [
-        "python3",
-        "{root}/aihc_bench/scripts/compile_with_cabal.py",
-        "--source",
-        "{source}",
-        "--build-dir",
-        "{build_dir}",
-        "--artifact",
-        "{artifact}",
-        "--exe",
-        "{package}",
-        "--ghc",
-        "{toolchains}/bin/ghc-9.14.1",
-        "--optimization",
-        "O2",
-        "--ghc-option=-fllvm",
         "--ghc-option=-rtsopts"
       ],
       "run": [
@@ -518,46 +422,11 @@
         "{package}",
         "--ghc",
         "{toolchains}/bin/ghc-9.14.1",
+        "--jobs",
+        "{threads}",
         "--optimization",
         "O0",
         "--ghc-option=-fasm",
-        "--ghc-option=-rtsopts"
-      ],
-      "run": [
-        "{artifact}",
-        "+RTS",
-        "-t{stats_file}",
-        "--machine-readable",
-        "-RTS"
-      ],
-      "baseline": true
-    },
-    {
-      "id": "ghc-9.14.1-llvm-O0",
-      "compiler_family": "ghc",
-      "compiler_version": "9.14.1",
-      "compiler_variant": "gmp",
-      "backend": "llvm",
-      "gc": "ghc-rts",
-      "optimization": "O0",
-      "artifact_suffix": "",
-      "runtime_stats": "ghc",
-      "compile": [
-        "python3",
-        "{root}/aihc_bench/scripts/compile_with_cabal.py",
-        "--source",
-        "{source}",
-        "--build-dir",
-        "{build_dir}",
-        "--artifact",
-        "{artifact}",
-        "--exe",
-        "{package}",
-        "--ghc",
-        "{toolchains}/bin/ghc-9.14.1",
-        "--optimization",
-        "O0",
-        "--ghc-option=-fllvm",
         "--ghc-option=-rtsopts"
       ],
       "run": [
@@ -593,6 +462,8 @@
         "{package}",
         "--ghc",
         "{toolchains}/bin/ghc-9.14.1-wasm",
+        "--jobs",
+        "{threads}",
         "--optimization",
         "O2",
         "--ghc-option=-rtsopts"
@@ -649,6 +520,8 @@
         "{package}",
         "--ghc",
         "{toolchains}/bin/ghc-9.14.1-wasm",
+        "--jobs",
+        "{threads}",
         "--optimization",
         "O0",
         "--ghc-option=-rtsopts"
@@ -704,7 +577,7 @@
         "-o",
         "{artifact_dir}",
         "+RTS",
-        "-N",
+        "-N{threads}",
         "-RTS"
       ],
       "run": [
@@ -735,7 +608,7 @@
         "-o",
         "{artifact_dir}",
         "+RTS",
-        "-N",
+        "-N{threads}",
         "-RTS"
       ],
       "precompile": [
@@ -767,36 +640,6 @@
       ]
     },
     {
-      "id": "aihc-llvm-semispace-O1",
-      "compiler_family": "aihc",
-      "compiler_version": "commit",
-      "compiler_variant": "default",
-      "backend": "llvm",
-      "gc": "semispace",
-      "optimization": "O1",
-      "aihc_target": "llvm",
-      "artifact_suffix": "",
-      "runtime_stats": "aihc",
-      "compile": [
-        "{aihc}",
-        "build",
-        "{source}",
-        "--target",
-        "llvm",
-        "--gc",
-        "semispace",
-        "-O1",
-        "-o",
-        "{artifact_dir}",
-        "+RTS",
-        "-N",
-        "-RTS"
-      ],
-      "run": [
-        "{artifact}"
-      ]
-    },
-    {
       "id": "ghc-9.14.1-native-O1",
       "compiler_family": "ghc",
       "compiler_version": "9.14.1",
@@ -819,46 +662,11 @@
         "{package}",
         "--ghc",
         "{toolchains}/bin/ghc-9.14.1",
+        "--jobs",
+        "{threads}",
         "--optimization",
         "O1",
         "--ghc-option=-fasm",
-        "--ghc-option=-rtsopts"
-      ],
-      "run": [
-        "{artifact}",
-        "+RTS",
-        "-t{stats_file}",
-        "--machine-readable",
-        "-RTS"
-      ],
-      "baseline": true
-    },
-    {
-      "id": "ghc-9.14.1-llvm-O1",
-      "compiler_family": "ghc",
-      "compiler_version": "9.14.1",
-      "compiler_variant": "gmp",
-      "backend": "llvm",
-      "gc": "ghc-rts",
-      "optimization": "O1",
-      "artifact_suffix": "",
-      "runtime_stats": "ghc",
-      "compile": [
-        "python3",
-        "{root}/aihc_bench/scripts/compile_with_cabal.py",
-        "--source",
-        "{source}",
-        "--build-dir",
-        "{build_dir}",
-        "--artifact",
-        "{artifact}",
-        "--exe",
-        "{package}",
-        "--ghc",
-        "{toolchains}/bin/ghc-9.14.1",
-        "--optimization",
-        "O1",
-        "--ghc-option=-fllvm",
         "--ghc-option=-rtsopts"
       ],
       "run": [
@@ -894,6 +702,8 @@
         "{package}",
         "--ghc",
         "{toolchains}/bin/ghc-9.14.1-wasm",
+        "--jobs",
+        "{threads}",
         "--optimization",
         "O1",
         "--ghc-option=-rtsopts"
@@ -949,7 +759,7 @@
         "-o",
         "{artifact_dir}",
         "+RTS",
-        "-N",
+        "-N{threads}",
         "-RTS"
       ],
       "run": [
@@ -980,7 +790,7 @@
         "-o",
         "{artifact_dir}",
         "+RTS",
-        "-N",
+        "-N{threads}",
         "-RTS"
       ],
       "precompile": [
@@ -1012,36 +822,6 @@
       ]
     },
     {
-      "id": "aihc-llvm-semispace-Os",
-      "compiler_family": "aihc",
-      "compiler_version": "commit",
-      "compiler_variant": "default",
-      "backend": "llvm",
-      "gc": "semispace",
-      "optimization": "Os",
-      "aihc_target": "llvm",
-      "artifact_suffix": "",
-      "runtime_stats": "aihc",
-      "compile": [
-        "{aihc}",
-        "build",
-        "{source}",
-        "--target",
-        "llvm",
-        "--gc",
-        "semispace",
-        "-Os",
-        "-o",
-        "{artifact_dir}",
-        "+RTS",
-        "-N",
-        "-RTS"
-      ],
-      "run": [
-        "{artifact}"
-      ]
-    },
-    {
       "id": "ghc-9.14.1-native-Os",
       "compiler_family": "ghc",
       "compiler_version": "9.14.1",
@@ -1064,46 +844,11 @@
         "{package}",
         "--ghc",
         "{toolchains}/bin/ghc-9.14.1",
+        "--jobs",
+        "{threads}",
         "--optimization",
         "Os",
         "--ghc-option=-fasm",
-        "--ghc-option=-rtsopts"
-      ],
-      "run": [
-        "{artifact}",
-        "+RTS",
-        "-t{stats_file}",
-        "--machine-readable",
-        "-RTS"
-      ],
-      "baseline": true
-    },
-    {
-      "id": "ghc-9.14.1-llvm-Os",
-      "compiler_family": "ghc",
-      "compiler_version": "9.14.1",
-      "compiler_variant": "gmp",
-      "backend": "llvm",
-      "gc": "ghc-rts",
-      "optimization": "Os",
-      "artifact_suffix": "",
-      "runtime_stats": "ghc",
-      "compile": [
-        "python3",
-        "{root}/aihc_bench/scripts/compile_with_cabal.py",
-        "--source",
-        "{source}",
-        "--build-dir",
-        "{build_dir}",
-        "--artifact",
-        "{artifact}",
-        "--exe",
-        "{package}",
-        "--ghc",
-        "{toolchains}/bin/ghc-9.14.1",
-        "--optimization",
-        "Os",
-        "--ghc-option=-fllvm",
         "--ghc-option=-rtsopts"
       ],
       "run": [
@@ -1139,6 +884,8 @@
         "{package}",
         "--ghc",
         "{toolchains}/bin/ghc-9.14.1-wasm",
+        "--jobs",
+        "{threads}",
         "--optimization",
         "Os",
         "--ghc-option=-rtsopts"

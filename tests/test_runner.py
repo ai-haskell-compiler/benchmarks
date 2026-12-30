@@ -3,6 +3,7 @@ import os
 import subprocess
 import time
 import tempfile
+import threading
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
@@ -16,15 +17,16 @@ from aihc_bench.database import Database
 from aihc_bench.toolchain import Compiler, CompilerDoesNotBuild
 from aihc_bench.runner import (
     INDEX_WARM_AGE_SECONDS,
-    _archive_store,
     remove_commit_data,
-    _restore_store,
     _configured_aihc_builds,
     _prepare_aihc_store,
     build_cells,
     MissingCorpus,
     runtime_is_package,
+    RELEASE_LOCK_MODULE,
     compile_cells,
+    compile_parallelism,
+    release_cache_directory,
     hackage_index_cache,
     hackage_index_identity,
     hold_hackage_index,
@@ -61,7 +63,7 @@ def aihc_configuration(backend, profile="O2", **extra):
         "backend": backend,
         "gc": "semispace",
         "optimization": profile,
-        "aihc_target": {"native": "{aihc_native_target}", "wasm": "wasm32-wasip3", "llvm": "llvm"}[backend],
+        "aihc_target": {"native": "{aihc_native_target}", "wasm": "wasm32-wasip3"}[backend],
         "artifact_suffix": ".wasm" if backend == "wasm" else "",
         "runtime_stats": "aihc",
         "compile": ["aihc", "build", "{source}", f"-{profile}", "-o", "{artifact_dir}"],
@@ -90,7 +92,6 @@ class RunnerTests(unittest.TestCase):
             "configurations": [
                 aihc_configuration("native"),
                 aihc_configuration("wasm", compile_path_env="AIHC_BENCH_WASM_CLANG"),
-                aihc_configuration("llvm"),
                 aihc_configuration("native", "O0"),
                 aihc_configuration("native", "O1"),
                 aihc_configuration("native", "Os"),
@@ -109,7 +110,7 @@ class RunnerTests(unittest.TestCase):
             ],
         }
 
-    def build(self, root, store=None, archive=None):
+    def build(self, root, store=None, **options):
         (root / "example.hs").write_text("main = putStrLn \"ok\"\n")
         with patch.dict(os.environ, {"AIHC_BENCH_TOOLCHAINS": "/toolchains"}):
             return build_cells(
@@ -120,7 +121,7 @@ class RunnerTests(unittest.TestCase):
                 root,
                 {"example": "example-experiment"},
                 aihc_store=store,
-                store_archive=archive,
+                **options,
             )
 
     def test_cells_cover_only_the_requested_benchmarks(self):
@@ -360,7 +361,7 @@ class RunnerTests(unittest.TestCase):
 
         self.assertEqual(
             [(target, optimization) for target, _, optimization, _ in builds],
-            [("test-native", "O2"), ("wasm32-wasip3", "O2"), ("llvm", "O2"), ("test-native", "O0"), ("test-native", "O1"), ("test-native", "Os")],
+            [("test-native", "O2"), ("wasm32-wasip3", "O2"), ("test-native", "O0"), ("test-native", "O1"), ("test-native", "Os")],
         )
         self.assertEqual(builds[1][3]["AIHC_WASM_CLANG"], "/toolchain/bin/clang")
 
@@ -387,7 +388,7 @@ class RunnerTests(unittest.TestCase):
                 builds = _configured_aihc_builds(self.config, "test-platform")
                 with patch.dict(os.environ, {"AIHC_HSC2HS": "/opt/hsc2hs"}):
                     overridden = build_cells(aihc_only, "test-platform", {"sha": "abc123"}, root / "worktree", root, {"example": "example-experiment"})
-        for name in ("aihc-native-O2", "aihc-wasm-O2", "aihc-llvm-O2"):
+        for name in ("aihc-native-O2", "aihc-wasm-O2"):
             self.assertEqual(cells[name].compile_environment["AIHC_HSC2HS"], hsc2hs)
         self.assertNotIn("AIHC_HSC2HS", cells["ghc-native-O2"].compile_environment)
         self.assertTrue(all(cell.compile_environment["AIHC_HSC2HS"] == hsc2hs for cell in compared))
@@ -428,7 +429,7 @@ class RunnerTests(unittest.TestCase):
         runtimes = [command for command in commands if "prepare-runtime" in command]
         self.assertEqual(
             [(command[command.index("--target") + 1], command[command.index("--gc") + 1]) for command in runtimes],
-            [("test-native", "semispace"), ("wasm32-wasip3", "semispace"), ("llvm", "semispace")],
+            [("test-native", "semispace"), ("wasm32-wasip3", "semispace")],
         )
         # aihc-base once per target and optimization level, since the level is
         # part of an installed package's identity.
@@ -438,7 +439,7 @@ class RunnerTests(unittest.TestCase):
         # level is part of an installed package's identity.
         self.assertEqual(
             sorted(set(zip([command[command.index("--target") + 1] for command in installs], levels))),
-            sorted({("test-native", "-O2"), ("wasm32-wasip3", "-O2"), ("llvm", "-O2"), ("test-native", "-O0"), ("test-native", "-O1"), ("test-native", "-Os")}),
+            sorted({("test-native", "-O2"), ("wasm32-wasip3", "-O2"), ("test-native", "-O0"), ("test-native", "-O1"), ("test-native", "-Os")}),
         )
         # Preparing the runtime and installing the core libraries are
         # compilations too, so aihc gets every core there as well.
@@ -466,8 +467,8 @@ class RunnerTests(unittest.TestCase):
         # aihc-prim depends on aihc-rts, so installing aihc-base builds the
         # runtime; there is no prepare-runtime command to call any more.
         self.assertEqual([command for command in commands if "prepare-runtime" in command], [])
-        # Two core libraries across the six target/level combinations.
-        self.assertEqual(len([command for command in commands if "install" in command]), 12)
+        # Two core libraries across the five target/level combinations.
+        self.assertEqual(len([command for command in commands if "install" in command]), 10)
 
     def test_failed_wasm_preparation_only_affects_wasm_cells(self):
         def fake_run(command, cwd, timeout, environment=None):
@@ -488,10 +489,9 @@ class RunnerTests(unittest.TestCase):
             )}
         self.assertIsNotNone(cells["aihc-wasm-O2"].setup_error)
         self.assertIsNone(cells["aihc-native-O2"].setup_error)
-        self.assertIsNone(cells["aihc-llvm-O2"].setup_error)
         self.assertIsNone(cells["ghc-native-O2"].setup_error)
 
-    def test_compile_records_time_and_size_and_measurement_carries_profile(self):
+    def test_compile_records_the_size_and_measurement_carries_profile(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             cells = [cell for cell in self.build(root) if cell.configuration["id"] == "ghc-native-O2"]
@@ -513,7 +513,7 @@ class RunnerTests(unittest.TestCase):
             # Artifact size is recorded after stripping.
             self.assertEqual(by_id["ghc-native-O2"]["artifact_bytes"], 3)
             self.assertTrue(by_id["ghc-native-O2"]["stripped"])
-            self.assertGreater(by_id["ghc-native-O2"]["wall_time_ns"], 0)
+            self.assertNotIn("wall_time_ns", by_id["ghc-native-O2"])
 
             def fake_measure(command, cwd, expected, timeout, runs, invoke, output_file=None):
                 return {"status": "measured", "metrics": [{"metric": "wall_time", "unit": "ns", "status": "ok", "estimate": 1, "samples": [1]}]}
@@ -521,11 +521,11 @@ class RunnerTests(unittest.TestCase):
             with patch("aihc_bench.runner.measure", side_effect=fake_measure):
                 results = {result["configuration"]: result for result in measure_cells(compiled, root, {"process_timeout_seconds": 1, "runs": 2})}
             self.assertEqual(results["ghc-native-O2"]["optimization"], "O2")
-            self.assertEqual([item["metric"] for item in results["ghc-native-O2"]["measurement"]["metrics"]], ["wall_time", "compile_time", "artifact_size"])
+            self.assertEqual([item["metric"] for item in results["ghc-native-O2"]["measurement"]["metrics"]], ["wall_time", "artifact_size"])
 
-    def test_every_compile_is_timed_from_scratch(self):
-        """A reused artifact has no compile time, and a warm build directory
-        would time an incremental no-op rather than a compile."""
+    def test_every_program_is_compiled_from_scratch(self):
+        """Only installed dependencies are shared: an artifact or a build
+        directory of an earlier run must not reach a result."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             cells = [cell for cell in self.build(root) if cell.configuration["id"] == "ghc-native-O2"]
@@ -551,76 +551,120 @@ class RunnerTests(unittest.TestCase):
                 (_, outcome), = compile_cells(cells, root, 30)
             self.assertEqual(commands, ["/toolchains/bin/ghc-9.14.1", "llvm-strip"])
             self.assertNotIn("cached", outcome)
-            self.assertGreater(outcome["wall_time_ns"], 0)
 
-    def test_the_aihc_store_is_reset_between_cells(self):
-        """``aihc build`` installs a benchmark's dependencies into a store
-        every cell of a commit shares. Left alone, the second benchmark to use
-        bytestring in a configuration would find it installed and its compile
-        time would not include installing it, while GHC's would."""
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            store = root / "store"
-            (store / "aihc-base").mkdir(parents=True)
-            (store / "aihc-base" / "lib").write_bytes(b"prepared")
-            archive = _archive_store(store)
+    @staticmethod
+    def _write_artifact(command):
+        """What the command of a cell leaves behind, for a fake ``run_command``."""
+        if command[0] in ("llvm-strip", "wasm-tools"):
+            Path(command[-1]).write_bytes(b"bin")
+        elif command[0] == "wasmtime":
+            Path(command[command.index("-o") + 1]).write_bytes(b"machine code")
+        elif command[0] == "aihc":
+            directory = Path(command[command.index("-o") + 1])
+            (directory / ("example.wasm" if "wasm" in directory.name else "example")).write_bytes(b"binary")
+        else:
+            Path(command[-1]).write_bytes(b"binary")
+        return subprocess.CompletedProcess(command, 0, "", "")
 
-            # What a timed compile leaves behind is gone at the next restore.
-            (store / "bytestring").mkdir()
-            (store / "bytestring" / "lib").write_bytes(b"installed by the last cell")
-            cell = [cell for cell in self.build(root) if cell.configuration["id"] == "aihc-native-O2"][0]
-            _restore_store(replace(cell, store_archive=archive))
-
-            self.assertEqual((store / "aihc-base" / "lib").read_bytes(), b"prepared")
-            self.assertFalse((store / "bytestring").exists())
-
-    def test_only_aihc_cells_carry_the_store_archive(self):
-        """GHC gets the same property from cabal's per-configuration store and
-        the build directory wipe: it simply starts empty."""
+    def test_compiles_run_at_the_same_time_and_share_the_store(self):
+        """What a compile costs is not published, so the compiles do not need
+        the machine for themselves, and a dependency that one installed is
+        there for the next."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             store = root / "store"
             store.mkdir()
-            by_id = {cell.configuration["id"]: cell for cell in self.build(root, archive=_archive_store(store))}
-            self.assertIsNotNone(by_id["aihc-native-O2"].store_archive)
-            self.assertIsNone(by_id["ghc-native-O2"].store_archive)
-
-    def test_compiles_run_one_at_a_time(self):
-        """Compile time is published, so a compile owns the machine.
-
-        Concurrent compiles made compile time a measure of how many other
-        compilers happened to be running; with -N each of them takes every
-        core, so a 32-core machine defaulted to 32 compilers on 32 cores.
-        """
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            cells = self.build(root)
-            concurrent = 0
-            peak = 0
+            cells = self.build(root, store=store)
+            self.assertEqual({cell.compile_command[cell.compile_command.index("--store") + 1] for cell in cells if "--store" in cell.compile_command}, {str(store)})
+            # Three compiles must be in progress for any of them to go on.
+            together = threading.Barrier(3, timeout=10)
+            lock = threading.Lock()
+            concurrent = peak = 0
+            found = []
 
             def fake_compile(command, cwd, timeout, environment=None):
                 nonlocal concurrent, peak
-                concurrent += 1
-                peak = max(peak, concurrent)
-                try:
-                    if command[0] in ("llvm-strip", "wasm-tools"):
-                        Path(command[-1]).write_bytes(b"bin")
-                    elif command[0] == "wasmtime":
-                        Path(command[command.index("-o") + 1]).write_bytes(b"machine code")
-                    else:
-                        target = Path(command[command.index("-o") + 1]) if "-o" in command else Path(command[-1])
-                        if target.is_dir() or command[0].endswith("aihc"):
-                            target.mkdir(parents=True, exist_ok=True)
-                            (target / "example").write_bytes(b"binary")
-                        else:
-                            Path(command[-1]).write_bytes(b"binary")
-                    return subprocess.CompletedProcess(command, 0, "", "")
-                finally:
-                    concurrent -= 1
+                if command[0] in ("aihc", "/toolchains/bin/ghc-9.14.1"):
+                    with lock:
+                        concurrent += 1
+                        peak = max(peak, concurrent)
+                    together.wait()
+                    with lock:
+                        found.append(len(list(store.iterdir())))
+                        (store / f"dependency-{len(found)}").mkdir()
+                        concurrent -= 1
+                return self._write_artifact(command)
 
             with patch("aihc_bench.runner.run_command", side_effect=fake_compile):
-                compile_cells(cells, root, 30)
-            self.assertEqual(peak, 1, "compiles overlapped")
+                compiled = compile_cells(cells, root, 30, jobs=3)
+            self.assertEqual(peak, 3)
+            self.assertEqual(found, list(range(len(cells))), "the store was reset")
+            self.assertEqual([outcome["status"] for _, outcome in compiled], ["compiled"] * len(cells))
+            self.assertEqual([cell for cell, _ in compiled], cells, "outcomes follow the cells, not the clock")
+
+    def test_a_machine_fault_stops_the_other_compiles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sleeper = root / "sleeper"
+            sleeper.write_text("#!/bin/sh\necho $$ > pid; exec sleep 60\n")
+            killed = root / "killed"
+            # It dies as the kernel kills a compiler, once the other one runs.
+            killed.write_text("#!/bin/sh\nwhile [ ! -s pid ]; do sleep 0.01; done; kill -9 $$\n")
+            for script in (sleeper, killed):
+                script.chmod(0o755)
+            native = next(cell for cell in self.build(root) if cell.configuration["id"] == "ghc-native-O2")
+            cells = [replace(native, compile_command=[str(script)], compile_cwd=root) for script in (sleeper, killed, sleeper)]
+            started = time.monotonic()
+            with self.assertRaises(MachineFault):
+                compile_cells(cells, root, 60, jobs=2)
+            self.assertLess(time.monotonic() - started, 30)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int((root / "pid").read_text()), 0)
+
+    def test_the_threads_of_all_compiles_share_the_cores(self):
+        with patch("aihc_bench.runner.os.cpu_count", return_value=12):
+            self.assertEqual(compile_parallelism(3, 100), (3, 4))
+            self.assertEqual(compile_parallelism(5, 100), (5, 2))
+            # One program gets every core, whatever the machine could take.
+            self.assertEqual(compile_parallelism(0, 1), (1, 12))
+            self.assertEqual(compile_parallelism(50, 100), (50, 1))
+        self.config["configurations"] = [aihc_configuration("native", compile=["aihc", "+RTS", "-N{threads}", "-RTS"])]
+        with tempfile.TemporaryDirectory() as directory:
+            (cell,) = self.build(Path(directory), threads=4)
+        self.assertIn("-N4", cell.compile_command)
+
+    def test_a_compiler_that_does_not_lock_its_downloads_gets_a_cache_per_compile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            worktree = root / "worktree"
+            caches = release_cache_directory(root, worktree)
+            self.assertIsNotNone(caches)
+            index = root / "home" / "aihc" / "hackage-index"
+            index.mkdir(parents=True)
+            (index / "index.txt").write_text("the index")
+            cells = self.build(root)
+            together = threading.Barrier(2, timeout=10)
+            used = []
+
+            def fake_compile(command, cwd, timeout, environment=None):
+                if command[0] == "aihc":
+                    cache = Path(environment["XDG_CACHE_HOME"])
+                    self.assertEqual((cache / "aihc" / "hackage-index" / "index.txt").read_text(), "the index")
+                    used.append(cache.name)
+                    if len(used) <= 2:
+                        together.wait()
+                        self.assertEqual(set(used[:2]), {"0", "1"})
+                elif command[0] == "/toolchains/bin/ghc-9.14.1":
+                    self.assertNotIn("XDG_CACHE_HOME", environment)
+                return self._write_artifact(command)
+
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": str(root / "home")}), patch("aihc_bench.runner.run_command", side_effect=fake_compile):
+                compiled = compile_cells(cells, root, 30, jobs=2, release_caches=caches)
+            self.assertEqual({outcome["status"] for _, outcome in compiled}, {"compiled"})
+            self.assertEqual(set(used), {"0", "1"})
+            (worktree / RELEASE_LOCK_MODULE).parent.mkdir(parents=True)
+            (worktree / RELEASE_LOCK_MODULE).touch()
+            self.assertIsNone(release_cache_directory(root, worktree))
 
     def test_strip_tool_follows_the_artifact_kind(self):
         native, temporary = strip_command(Path("/a/program"))
@@ -653,7 +697,7 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(cell.artifact.read_bytes(), b"small")
             self.assertFalse(cell.artifact.with_name("example.wasm.stripped").exists())
 
-    def test_wasm_artifacts_are_precompiled_after_the_timed_compile_and_strip(self):
+    def test_wasm_artifacts_are_precompiled_after_the_strip(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             cells = [cell for cell in self.build(root) if cell.configuration["id"] == "aihc-wasm-O2"]
@@ -827,20 +871,12 @@ class RunnerTests(unittest.TestCase):
             )
         self.assertEqual(cell.compile_command[:2], [str(COMPILER.program), "build"])
 
-    def test_every_core_library_is_installed_ahead_of_the_timed_compile(self):
-        """Installing a dependency is part of what a compiler is timed doing.
-
-        The real suite has benchmarks depending on bytestring and text, which
-        GHC ships and AIHC does not; both compilers install them inside the
-        timed compile. The core libraries are the exception on the AIHC side,
-        as base and the other wired-in packages are on the GHC side: they are
-        the compiler's own, and no benchmark builds them either.
-
-        Preparing aihc-base alone left the rest of that set inside the timed
-        compile, so a benchmark reaching bytestring rebuilt aihc-internal and
-        aihc-template-haskell -- about 11 MB of core library -- in every cell,
-        while GHC never rebuilds its wired-in closure at all.
-        """
+    def test_every_core_library_is_installed_ahead_of_the_compiles(self):
+        """AIHC's core libraries are the compiler's own, as base and the
+        other wired-in packages are GHC's. Every benchmark needs them, so
+        compiles that start together would each build them. Preparing
+        aihc-base alone leaves out aihc-internal and aihc-template-haskell,
+        which a benchmark reaches through bytestring."""
         completed = subprocess.CompletedProcess([], 0, "", "")
         config = load_config(REPO_ROOT / "benchmark.json")
         with tempfile.TemporaryDirectory() as directory:
@@ -1148,7 +1184,7 @@ class BaselineTests(unittest.TestCase):
         return (cell, {"status": status, **extra})
 
     BASELINE = {"id": "ghc-9.14.1-native-O2", "baseline": True}
-    OTHER_BASELINE = {"id": "ghc-9.14.1-llvm-O2", "baseline": True}
+    OTHER_BASELINE = {"id": "ghc-9.14.1-wasm-O2", "baseline": True}
     # Every configured GHC configuration is a baseline, so this one is
     # hypothetical: it guards the branch, not a configuration that exists.
     NOT_BASELINE = {"id": "ghc-9.14.1-native-O2-unblessed"}
@@ -1162,7 +1198,7 @@ class BaselineTests(unittest.TestCase):
         """A single broken backend is a partial result, not a useless one."""
         compiled = [
             self._pair("example", self.BASELINE, "compiled"),
-            self._pair("example", self.OTHER_BASELINE, "compile_failed", stderr="llvm missing"),
+            self._pair("example", self.OTHER_BASELINE, "compile_failed", stderr="wasm-ld missing"),
         ]
         require_baseline(compiled, ["example"])
 
@@ -1260,7 +1296,7 @@ class BaselineReuseTests(unittest.TestCase):
             "configuration": configuration,
             "compiler_family": "ghc",
             "baseline": True,
-            "compile": {"status": "compiled", "wall_time_ns": 3_000_000_000},
+            "compile": {"status": "compiled", "artifact_bytes": 3_000},
             "measurement": {"status": status, "metrics": [{"metric": name} for name in sorted(INVOCATION_METRIC_NAMES)]},
         }
 
@@ -1331,12 +1367,12 @@ class BaselineReuseTests(unittest.TestCase):
         self.assertEqual(reusable_baselines(database, {}, self.EXPERIMENTS, "test-platform", self.ENVIRONMENT), {})
 
     def test_a_reused_result_says_where_it_came_from(self):
-        """Its compile time is another moment's, so the entry has to say so."""
+        """Its run time is another moment's, so the entry has to say so."""
         entry = dict(self._ghc(), _measured_at="2026-09-19T12:00:00", _measured_for="f" * 40)
         result = reused_result(entry)
         self.assertEqual(result["reused_from"], {"commit_sha": "f" * 40, "measured_at": "2026-09-19T12:00:00"})
         self.assertNotIn("_measured_at", result)
-        self.assertEqual(result["compile"]["wall_time_ns"], 3_000_000_000)
+        self.assertEqual(result["compile"]["artifact_bytes"], 3_000)
 
     def test_a_reused_baseline_satisfies_the_guard(self):
         """It compiled and ran on this machine, inside the window."""
@@ -1385,10 +1421,8 @@ class PhaseTimingTests(unittest.TestCase):
 
 class CoreLibraryPreparationTests(unittest.TestCase):
     """GHC never rebuilds its wired-in closure for a benchmark, and AIHC's own
-    lock marks the same set "source": "core". Preparing only aihc-base left
-    the rest inside the timed compile: a benchmark reaching bytestring pulled
-    in aihc-internal and aihc-template-haskell, about 11 MB of core library,
-    rebuilt for every cell."""
+    lock marks the same set "source": "core". All of them are
+    prepared, not only aihc-base."""
 
     def _worktree(self, root, names):
         core = Path(root) / "core-libs"
@@ -1430,7 +1464,7 @@ class CoreLibraryPreparationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(core_library_paths(Path(directory)), [])
 class ContentionTests(unittest.TestCase):
-    """Compile time and run time both move under contention, in a way that is
+    """Run time moves under contention, in a way that is
     indistinguishable afterwards from a change in the compiler. Both happened
     on these machines: a second sweep beside the continuous service, and a
     laptop measuring while other work compiled on it."""

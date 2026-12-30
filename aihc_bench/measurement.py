@@ -165,18 +165,10 @@ def _failure(status: str, samples: List[Dict[str, Any]], sample: ProcessMeasurem
     }
 
 
-def compile_metrics(compile_result: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Metrics describing the compilation, appended to the measurement metrics."""
-    wall_time = compile_result.get("wall_time_ns")
+def artifact_metrics(compile_result: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Metrics describing the compiled program, appended to the measurement metrics."""
     artifact_bytes = compile_result.get("artifact_bytes")
     return [
-        {
-            "metric": "compile_time",
-            "unit": "ns",
-            "status": "ok" if wall_time is not None else "unavailable",
-            "estimate": wall_time,
-            "samples": [wall_time] if wall_time is not None else [],
-        },
         {
             "metric": "artifact_size",
             "unit": "byte",

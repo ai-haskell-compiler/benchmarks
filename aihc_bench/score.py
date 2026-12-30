@@ -6,7 +6,7 @@ score of a level is::
 
     compile ** c  *  run ** r  *  size ** s
 
-``compile`` is the cost of the timed compile, ``run`` is the cost of one run
+``compile`` is the cost of the compile, ``run`` is the cost of one run
 of the program, and ``size`` is the size of the stripped artifact. The
 exponents ``(c, r, s)`` are the weights of the level (``LEVEL_WEIGHTS``). The
 score of a level is the geometric mean over the benchmarks. A lower score is
@@ -59,7 +59,7 @@ from .compare import CompareError, Side, applied_environment, build_side_cells, 
 from .git_history import create_worktree, remove_worktree
 from .measurement import _sample_record, run_status
 from .process import ProcessMeasurement, run_command_counted, run_measured_fixed
-from .runner import AIHC_RTS_OPTIONS, Cell, compile_cells
+from .runner import Cell, compile_cells
 from .schema import new_run_id, utc_now
 
 BOOTSTRAP_ITERATIONS = 1000
@@ -73,10 +73,6 @@ MINIMUM_EFFECT = 0.005
 #: together, but a stored side A does not. For compilers that optimize
 #: equally, a side A from a different hour gave changes from -1.1% to 1.2%.
 MINIMUM_EFFECT_STORED_MACOS = 0.02
-#: How much longer than its limit a compile can take when several go at the
-#: same time. The limit is for a compile that has all processors. With one
-#: thread, 5 others, and a busy machine, two compiles of 250 s took 600 s.
-PARALLEL_TIMEOUT_FACTOR = 3
 #: How this version compiles and runs a cell. A stored side A of a different
 #: method has different costs for the same compiler, so it is not used. Add
 #: one when a change moves the costs. Version 1 had no number: it compiled
@@ -124,17 +120,7 @@ FILE_READING_PACKAGES = ("aihc-cpp-stackage", "aihc-parser-stackage")
 #: The benchmarks of ``score --quick``: cheap ones with little noise.
 QUICK_BENCHMARKS = ("fgl-queries-v1", "happy-codegen-v1", "sha-digest-v2", "string-metrics-v1")
 
-SCORE_BACKENDS = ("native", "llvm", "wasm")
-
-
-def default_jobs() -> int:
-    """How many measured compiles can go at the same time on this machine.
-
-    Each has one runtime thread, but it also starts a C compiler and a linker.
-    Its heap limit is 4 GiB.
-    """
-    memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-    return max(1, min((os.cpu_count() or 2) // 2, memory // (6 << 30)))
+SCORE_BACKENDS = ("native", "wasm")
 
 
 def select_score_configuration(
@@ -232,7 +218,7 @@ def compile_interleaved(
     The side that goes first changes with each round. A cell of a level that
     gives the compile no weight is compiled one time only, because only its
     artifact is of use. Up to ``jobs`` compiles of one round go at the same
-    time, and then each cell needs its own store (``with_own_store``). Side A
+    time, and each cell needs its own store (``with_own_store``). Side A
     does not compile a cell in ``stored``: a baseline has its numbers. Returns, for each side, the cells it compiled
     with the outcome of their last compile, and for each cell the compile
     samples of each side.
@@ -250,9 +236,6 @@ def compile_interleaved(
     def compile_one(item: Tuple[Key, int]) -> Dict[str, Any]:
         key, index = item
         cell = keyed[index][key]
-        if jobs > 1:
-            limit = float(cell.benchmark.get("compile_timeout_seconds", timeout))
-            cell = replace(cell, benchmark={**cell.benchmark, "compile_timeout_seconds": limit * PARALLEL_TIMEOUT_FACTOR})
         try:
             with enter_side(index):
                 return compile_offline(compile_all, cell, root, timeout)
@@ -385,16 +368,16 @@ def require_equal_path_lengths(key: Key, a: Dict[str, List[int]], b: Dict[str, L
 def with_one_thread(cell: Cell) -> Cell:
     """The cell, with a compile on one capability of the runtime.
 
-    With ``-N`` the threads of the compiler share their work in a different
+    With more, the threads of the compiler share their work in a different
     order each time, and idle capabilities retire instructions while they
-    look for work. The published compile times keep ``-N``: they are wall
-    times. The heap limit is that of the ``aihc`` of the flake.
+    look for work. The heap limit is that of the ``aihc`` of the flake.
     """
     command = list(cell.compile_command or [])
-    size = len(AIHC_RTS_OPTIONS)
-    for index in range(len(command)):
-        if command[index : index + size] == AIHC_RTS_OPTIONS:
-            command[index : index + size] = ["+RTS", "-N1", "-M4G", "-RTS"]
+    for index in range(len(command) - 2):
+        start, threads, end = command[index : index + 3]
+        if start == "+RTS" and re.fullmatch(r"-N\d*", threads) and end == "-RTS":
+            command[index : index + 3] = ["+RTS", "-N1", "-M4G", "-RTS"]
+            break
     return replace(cell, compile_command=command or None)
 
 

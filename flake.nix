@@ -21,19 +21,19 @@
       # runner's compile script passes ghc-pkg explicitly; without a sibling
       # cabal would fall back to whatever ghc-pkg is on PATH (nothing, in a
       # clean Nix environment) and fail to configure the package.
-      ghcToolchain = suffix: compiler: prefix: extraInputs:
+      ghcToolchain = suffix: compiler: prefix:
         map (tool:
           pkgs.writeShellApplication {
             name = "${tool}-${suffix}";
-            runtimeInputs = [compiler] ++ extraInputs;
+            runtimeInputs = [compiler];
             text = ''exec ${prefix}${tool} "$@"'';
           }) ["ghc" "ghc-pkg" "hsc2hs"];
       wasmGhc = ghc-wasm-meta.packages.${pkgs.stdenv.hostPlatform.system}.wasm32-wasi-ghc-9_14;
       toolchains = pkgs.symlinkJoin {
         name = "aihc-bench-toolchains";
         paths =
-          ghcToolchain "9.14.1" pkgs.haskell.compiler.ghc9141 "" [llvm.llvm]
-          ++ ghcToolchain "9.14.1-wasm" wasmGhc "wasm32-wasi-" [];
+          ghcToolchain "9.14.1" pkgs.haskell.compiler.ghc9141 ""
+          ++ ghcToolchain "9.14.1-wasm" wasmGhc "wasm32-wasi-";
       };
       wasmClang = pkgs.writeShellApplication {
         name = "clang";
@@ -76,9 +76,7 @@
       # The Clang that AIHC compiles and links with, and the LLD and LLVM
       # binutils from the same LLVM release. An LTO link reads bitcode with
       # the LLVM of LLD, and an LLVM cannot read the bitcode of a newer LLVM.
-      # With Clang 21 and LLD 19, each AIHC -O2 and -Os build of the llvm
-      # backend failed with "Unknown attribute kind". The GHC toolchains and
-      # the Wasm Clang keep LLVM 19 above.
+      # The Wasm Clang keeps LLVM 19 above.
       native = pkgs.llvmPackages;
       runtimeInputs = [pkgs.python3 pkgs.git pkgs.wrangler pkgs.wasmtime pkgs.wasm-tools pkgs.wit-bindgen native.clang native.lld native.bintools native.bintools-unwrapped pkgs.binaryen pkgs.cabal-install];
       runner = pkgs.writeShellApplication {

@@ -49,7 +49,7 @@ async function start() {
       child ? [" · child ", el("a", { href: `/commit.html?sha=${child.sha}`, class: "mono" }, shortSha(child.sha))] : null,
     );
     renderRuns(data);
-    const metrics = [...new Set(data.measurements.map((row) => row.metric))];
+    const metrics = [...new Set(data.measurements.map((row) => row.metric))].filter((metric) => metric in METRIC_LABELS);
     const order = Object.keys(METRIC_LABELS);
     metrics.sort((a, b) => order.indexOf(a) - order.indexOf(b));
     state.metric = fillSelect(metricSelect, metrics, state.metric, METRIC_LABELS);

@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import os
+import queue
 import re
 import shutil
 import signal
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -21,8 +23,8 @@ from .config import CORE_PACKAGE, ConfigError, expand_command
 from .database import Database
 from .git_history import GitError, create_worktree, fetch, path_exists, remove_worktree, rev_parse
 from .git_dependencies import GitDependencyError, package_names, stage_git_dependencies
-from .measurement import INVOCATION_METRIC_NAMES, MEASURED_STATUSES, OutputFile, compile_metrics, measure
-from .process import run_command, run_measured
+from .measurement import INVOCATION_METRIC_NAMES, MEASURED_STATUSES, OutputFile, artifact_metrics, measure
+from .process import kill_running_commands, run_command, run_measured, utf8_locale
 from .schema import environment_record, new_run_id, result_envelope
 from .wasm_sysroot import wasm_environment_for_commit
 from .toolchain import (
@@ -59,16 +61,12 @@ class Cell:
     #: artifact runs as it is.
     precompile_command: Optional[List[str]] = None
     precompiled: Optional[Path] = None
-    #: The prepared AIHC store, restored before this cell's timed compile so
-    #: that what an earlier cell installed is not already there; see
-    #: ``_archive_store``.
-    store_archive: Optional[Path] = None
-    #: In place of ``store_archive``, a prepared store and the path of the
-    #: copy of it that only this cell uses (source, copy); see
-    #: ``with_own_store``.
+    #: A prepared store and the path of the copy of it that only this cell
+    #: uses (source, copy); see ``with_own_store``. Without it, the cell
+    #: shares the store its compile command names with every other cell.
     store_copy: Optional[Tuple[Path, Path]] = None
     #: The benchmark directory an AIHC cell compiles is a scratch copy made
-    #: just before the timed compile (source, copy); see ``compile_cells``.
+    #: just before the compile (source, copy); see ``compile_cells``.
     source_copy: Optional[Tuple[Path, Path]] = None
     #: Files copied over the scratch copy after it is made: the benchmark
     #: directory of a ``package_env`` benchmark, whose package comes from the
@@ -91,6 +89,7 @@ def run_commit(
     commit: Dict[str, Any],
     aihc_repository: Path,
     root: Path,
+    jobs: int = 0,
 ) -> List[Dict[str, Any]]:
     """Measure ``commit`` for the benchmarks in ``experiments``.
 
@@ -99,7 +98,8 @@ def run_commit(
     built and its store prepared once; every benchmark then gets its own
     attempt and envelope under its own experiment, so a benchmark added
     later can be filled in without touching the others. ``suite`` keys the
-    shared AIHC store cache. Returns one envelope per experiment.
+    shared AIHC store cache. ``jobs`` is how many programs compile at the same
+    time; zero means ``default_jobs``. Returns one envelope per experiment.
     """
     machine_id = machine["machine_id"]
     # Before anything is measured, so the whole commit resolves against the
@@ -162,7 +162,7 @@ def run_commit(
             create_worktree(aihc_repository, worktree, commit["sha"])
         # The Wasm backend's sysroot and linker depend on the commit; see
         # wasm_sysroot. Every aihc invocation of this commit -- preparing the
-        # store as much as the timed compiles -- reads them from the process
+        # store as much as the compiles -- reads them from the process
         # environment, so they are set here for the commit and restored after.
         wasm_environment = wasm_environment_for_commit(aihc_repository, commit["sha"], root, setup_timeout)
         os.environ.update(wasm_environment)
@@ -177,8 +177,8 @@ def run_commit(
             aihc_setup_errors = _prepare_aihc_store(
                 config, platform_id, worktree, root, aihc_store, setup_timeout, compiler=compiler.program
             )
-            store_archive = _archive_store(aihc_store)
 
+        jobs, threads = compile_parallelism(jobs, len(experiments) * len(config["configurations"]))
         cells = build_cells(
             config,
             platform_id,
@@ -188,7 +188,7 @@ def run_commit(
             experiments,
             aihc_store=aihc_store,
             aihc_setup_errors=aihc_setup_errors,
-            store_archive=store_archive,
+            threads=threads,
             compiler=compiler.program,
             wasi_http=bool(wasm_environment),
         )
@@ -204,7 +204,9 @@ def run_commit(
             )
         cells = with_ghc_core_stores(cells, ghc_core, config.get("_core_dir"))
         with phases.timing("compile"):
-            compiled = compile_cells(cells, root, compile_timeout)
+            compiled = compile_cells(
+                cells, root, compile_timeout, jobs=jobs, release_caches=release_cache_directory(root, worktree)
+            )
         # A reused baseline is a baseline: it compiled and ran here, inside
         # the window, on this environment.
         require_baseline(compiled, experiments, satisfied={benchmark for benchmark, _ in reused})
@@ -517,18 +519,19 @@ def build_cells(
     *,
     aihc_store: Optional[Path] = None,
     aihc_setup_errors: Optional[Dict[str, str]] = None,
-    store_archive: Optional[Path] = None,
+    threads: Optional[int] = None,
     compiler: Optional[Path] = None,
     wasi_http: bool = False,
 ) -> List[Cell]:
     """One cell per benchmark and configuration.
 
     ``compiler`` is the built ``aihc`` that ``{aihc}`` in a compile command
-    names; see ``toolchain.build_compiler``. ``wasi_http`` says the commit's
-    Wasm components import ``wasi:http`` (see ``wasm_sysroot``), which the
-    host must then provide; the AIHC Wasm run commands get ``-S http``
-    beside the ``-S cli`` they carry, here rather than in ``benchmark.json``,
-    whose configurations the experiment ids hash.
+    names; see ``toolchain.build_compiler``. ``threads`` is what ``{threads}``
+    names: how many threads one compile uses, by default every core.
+    ``wasi_http`` says the commit's Wasm components import ``wasi:http`` (see
+    ``wasm_sysroot``), which the host must then provide; the AIHC Wasm run
+    commands get ``-S http`` beside the ``-S cli`` they carry, here rather
+    than in ``benchmark.json``, whose configurations the experiment ids hash.
     """
     aihc_setup_errors = aihc_setup_errors or {}
     platform_values = config["platforms"][platform_id]
@@ -591,6 +594,7 @@ def build_cells(
                 "build_dir": str(build_dir),
                 "commit": commit["sha"],
                 "toolchains": toolchains,
+                "threads": str(threads or os.cpu_count() or 1),
                 "stats_file": str(stats_file),
                 "stats_dir": str(stats_dir),
                 "output": str(output_path),
@@ -657,7 +661,6 @@ def build_cells(
                     run_environment=run_environment,
                     precompile_command=precompile_command,
                     precompiled=precompiled if available else None,
-                    store_archive=store_archive if family == "aihc" and available else None,
                     source_copy=source_copy if available else None,
                     source_overlay=source if available and package is not None else None,
                     run_cwd=run_cwd,
@@ -890,7 +893,7 @@ def _with_profile(run_command: List[str], configuration: Dict[str, Any]) -> List
 
     A benchmark flagged ``profile_argument`` does a different amount of work
     in each cell, and the profile name (``O0``, ``Os``, ``O1``, ``O2``)
-    followed by the backend (``native``, ``llvm``, ``wasm``) selects that
+    followed by the backend (``native``, ``wasm``) selects that
     size: an AIHC ``-O2`` build is many times faster than an ``-O0`` one,
     and a Wasm build under Wasmtime many times slower than a native one, so
     one size for every cell gave some of them milliseconds and others tens
@@ -903,9 +906,61 @@ def _with_profile(run_command: List[str], configuration: Dict[str, Any]) -> List
 
 
 #: Preparing the runtime and installing the core libraries are compilations
-#: too, so aihc gets the whole machine there as well as in the timed step
-#: (where ``benchmark.json`` carries the same options).
+#: too. They go one at a time, so each gets the whole machine.
 AIHC_RTS_OPTIONS = ["+RTS", "-N", "-RTS"]
+
+
+#: Memory to allow for each compile that goes at the same time as others.
+MEMORY_PER_COMPILE = 6 << 30
+
+
+def default_jobs() -> int:
+    """How many compiles can go at the same time on this machine.
+
+    Half of the cores, because each compile also starts C compilers and
+    linkers, and no more than the memory allows.
+    """
+    memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    return max(1, min((os.cpu_count() or 2) // 2, memory // MEMORY_PER_COMPILE))
+
+
+def compile_parallelism(jobs: int, cells: int) -> Tuple[int, int]:
+    """How many of ``cells`` compile at the same time, and the threads of each.
+
+    ``jobs`` is the wanted number, or zero for ``default_jobs``. The threads
+    share the cores, so all compiles together do not claim more than there are.
+    """
+    jobs = max(1, min(jobs or default_jobs(), cells))
+    return jobs, max(1, (os.cpu_count() or 1) // jobs)
+
+
+#: The lock that AIHC takes on a Hackage release while it unpacks it.
+RELEASE_LOCK_MODULE = Path("bin") / "aihc" / "libs" / "hackage" / "src" / "Aihc" / "Hackage" / "FileLock.hs"
+
+
+def release_cache_directory(root: Path, worktree: Path) -> Optional[Path]:
+    """Where concurrent compiles keep a cache of Hackage releases each, if they must.
+
+    Two compilers that needed the same release both unpacked it into
+    ``~/.cache/aihc/hackage``, and each deleted what the other had written,
+    until ai-haskell-compiler/aihc#4706. One of them then failed with "No
+    .cabal file found", and the damaged release could stay in the cache. A
+    commit from before that change gets one cache for each concurrent compile;
+    ``None`` means that the compiler can share one.
+    """
+    if (worktree / RELEASE_LOCK_MODULE).is_file():
+        return None
+    return root / ".cache" / "aihc-release-caches"
+
+
+def _release_cache_environment(cache: Path) -> Dict[str, str]:
+    """Point AIHC at the releases in ``cache``, with the machine's Hackage index."""
+    index = hackage_index_cache().parent
+    link = cache / "aihc" / index.name
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if not link.is_symlink():
+        link.symlink_to(index, target_is_directory=True)
+    return {"XDG_CACHE_HOME": str(cache)}
 
 
 def compile_cells(
@@ -913,19 +968,26 @@ def compile_cells(
     root: Path,
     default_timeout_seconds: float,
     run: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+    *,
+    jobs: int = 1,
+    release_caches: Optional[Path] = None,
 ) -> List[Tuple[Cell, Dict[str, Any]]]:
-    """Compile every cell, one at a time.
+    """Compile every cell, ``jobs`` at the same time.
 
-    Compile time is a published metric, so compilation is as timing-sensitive
-    as execution and gets the machine to itself. Compiling configurations
-    concurrently made compile time a measure of how many other compilers
-    happened to be running -- with ``-N`` giving each of them every core, a
-    32-core machine defaulted to 32 compilers claiming 32 cores each. The
-    compiler still uses the whole machine; only one does at a time.
+    What a compile costs is not published, so compiles can share the machine
+    and the dependencies: a package that one cell installs into its store is
+    there for every later cell that needs the same build of it. Both
+    compilers publish a store entry with a rename, so two compiles that build
+    the same package at the same time do not harm each other.
+
+    The outcomes are in the order of the cells, whichever finishes first. A
+    ``MachineFault`` or an interrupt stops the compiles that still run.
+    ``release_caches`` is that of ``release_cache_directory``.
 
     ``run`` runs the compiler; the default is ``run_command``. With
     ``process.run_command_counted`` the outcome of a compiled cell also has
-    ``cpu_time_ns`` and ``instructions``, which ``score`` reads.
+    ``wall_time_ns``, ``cpu_time_ns`` and ``instructions``, which ``score``
+    reads. That function works on the main thread only, so ``jobs`` must be 1.
     """
     cell_list = list(cells)
     outcomes: List[Tuple[Cell, Dict[str, Any]]] = []
@@ -936,16 +998,30 @@ def compile_cells(
         elif not cell.compile_command:
             outcomes.append((cell, {"status": "unavailable", "reason": cell.unavailable_reason}))
 
+    free_caches: "queue.SimpleQueue[Path]" = queue.SimpleQueue()
+    if release_caches and jobs > 1:
+        for number in range(jobs):
+            free_caches.put(release_caches / str(number))
+
     def compile_one(cell: Cell) -> Tuple[Cell, Dict[str, Any]]:
+        if not release_caches or jobs == 1 or cell.configuration["compiler_family"] != "aihc":
+            return compile_in(cell, cell.compile_environment)
+        cache = free_caches.get()
+        try:
+            return compile_in(cell, {**cell.compile_environment, **_release_cache_environment(cache)})
+        finally:
+            free_caches.put(cache)
+
+    def compile_in(cell: Cell, environment: Dict[str, str]) -> Tuple[Cell, Dict[str, Any]]:
         # A benchmark can carry its own compile limit, as it can carry its
         # own process limit; see docs/architecture.md.
         timeout_seconds = float(cell.benchmark.get("compile_timeout_seconds", default_timeout_seconds))
-        # Compile time is a published metric, so every cell is compiled from
-        # scratch: a reused artifact has no compile time at all, and a warm
-        # cabal ``dist`` or aihc build directory would time an incremental
-        # no-op rather than the compile the metric claims to describe.
+        # Only the installed dependencies are shared. The program itself is
+        # compiled from scratch, so an artifact or a build directory that an
+        # earlier run left cannot reach a result.
         shutil.rmtree(cell.build_dir, ignore_errors=True)
-        _restore_store(cell)
+        if cell.store_copy:
+            clone_store(*cell.store_copy)
         cell.artifact.unlink(missing_ok=True)
         if cell.precompiled:
             cell.precompiled.unlink(missing_ok=True)
@@ -954,8 +1030,6 @@ def compile_cells(
         if cell.stats_file:
             Path(cell.stats_file).parent.mkdir(parents=True, exist_ok=True)
         if cell.source_copy:
-            # Before the clock starts: copying the sources is the runner's
-            # work, not the compiler's.
             original, copy = cell.source_copy
             shutil.rmtree(copy, ignore_errors=True)
             copy.unlink(missing_ok=True)
@@ -978,14 +1052,8 @@ def compile_cells(
                 )
             except (GitDependencyError, OSError) as error:
                 return cell, {"status": "compile_failed", "stderr": str(error)}
-        start = time.perf_counter_ns()
         try:
-            process = (run or run_command)(
-                cell.compile_command or [],
-                cell.compile_cwd,
-                timeout_seconds,
-                cell.compile_environment,
-            )
+            process = (run or run_command)(cell.compile_command or [], cell.compile_cwd, timeout_seconds, environment)
         except subprocess.TimeoutExpired:
             # A compile that runs this long is a failure of the compiler, not
             # a measurement: it would hold up every other cell of the commit.
@@ -993,7 +1061,6 @@ def compile_cells(
                 "status": "compile_timed_out",
                 "stderr": f"the compile did not finish within {timeout_seconds:g} seconds",
             }
-        wall_time_ns = time.perf_counter_ns() - start
         if process.returncode == -signal.SIGKILL:
             # Nothing a compiler does ends in SIGKILL: the runner's own
             # timeout is reported above, so this is the kernel -- memory, or
@@ -1006,7 +1073,6 @@ def compile_cells(
             return cell, {
                 "status": "compile_failed",
                 "exit_code": process.returncode,
-                "wall_time_ns": wall_time_ns,
                 "stderr": process.stderr[-8192:],
             }
         if not cell.artifact.exists():
@@ -1017,33 +1083,60 @@ def compile_cells(
             # run is the compiler's result, like any other broken artifact.
             return cell, {
                 "status": "compile_failed",
-                "wall_time_ns": wall_time_ns,
                 "stderr": f"the compiler wrote a program with an invalid code signature:\n{describe_problems(unsigned)}",
             }
         strip_error = strip_artifact(cell.artifact, root, timeout_seconds)
         if strip_error:
-            return cell, {"status": "compile_failed", "wall_time_ns": wall_time_ns, "stderr": strip_error[-8192:]}
+            return cell, {"status": "compile_failed", "stderr": strip_error[-8192:]}
         unsigned = signature_failures(cell.artifact, timeout_seconds)
         if unsigned:
             raise MachineFault(f"stripping broke the code signature of {cell.artifact}:\n{describe_problems(unsigned)}")
         precompile_error = precompile_artifact(cell, root, timeout_seconds)
         if precompile_error:
-            return cell, {"status": "compile_failed", "wall_time_ns": wall_time_ns, "stderr": precompile_error[-8192:]}
+            return cell, {"status": "compile_failed", "stderr": precompile_error[-8192:]}
         outcome = {
             "status": "compiled",
-            "wall_time_ns": wall_time_ns,
             "artifact_bytes": cell.artifact.stat().st_size,
             "stripped": True,
             "precompiled": cell.precompiled is not None,
         }
-        for name in ("cpu_time_ns", "instructions"):
+        for name in ("wall_time_ns", "cpu_time_ns", "instructions"):
             if getattr(process, name, None) is not None:
                 outcome[name] = getattr(process, name)
         return cell, outcome
 
-    for index, cell in enumerate(available):
-        progress.report("compile", index, len(available), f"{cell.benchmark['id']} {cell.configuration['id']}")
-        outcomes.append(compile_one(cell))
+    def report(done: int, cell: Cell) -> None:
+        progress.report("compile", done, len(available), f"{cell.benchmark['id']} {cell.configuration['id']}")
+
+    if jobs == 1:
+        for index, cell in enumerate(available):
+            report(index, cell)
+            outcomes.append(compile_one(cell))
+        return outcomes
+
+    # The first use calls ``setlocale``, which changes the whole process for a
+    # moment; not while other threads run.
+    utf8_locale()
+    with ThreadPoolExecutor(jobs, thread_name_prefix="compile") as pool:
+        futures = [pool.submit(compile_one, cell) for cell in available]
+        try:
+            pending: Set[Future] = set(futures)
+            while pending:
+                # The one that started first of those that still run.
+                oldest = next(cell for cell, future in zip(available, futures) if future in pending)
+                report(len(futures) - len(pending), oldest)
+                finished, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    future.result()
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            # Again until all have stopped: a thread can start its next
+            # command after the first round.
+            while wait(futures, timeout=0.2).not_done:
+                kill_running_commands()
+            raise
+    outcomes.extend(future.result() for future in futures)
     return outcomes
 
 
@@ -1060,59 +1153,16 @@ def signature_failures(artifact: Path, timeout_seconds: float) -> Dict[str, str]
     return codesign_failures([str(artifact)], timeout_seconds)
 
 
-def _archive_store(store: Path) -> Optional[Path]:
-    """Snapshot the AIHC store as preparation left it, for ``_restore_store``.
-
-    ``aihc build`` installs a benchmark's dependencies into the store it is
-    given, and that store is shared by every cell of a commit: without a
-    snapshot the second benchmark to use ``bytestring`` in a configuration
-    would find it already installed and its compile time would not include
-    installing it, while GHC's compile time would. Cabal's per-configuration
-    store and the wipe in ``compile_one`` give the GHC side the same property
-    by simply starting empty.
-    """
-    if not store.is_dir():
-        return None
-    archive = store.with_name(f"{store.name}-prepared.tar")
-    with tarfile.open(archive, "w") as tar:
-        tar.add(store, arcname=".")
-    return archive
-
-
-def _restore_store(cell: Cell) -> None:
-    """Put the AIHC store back to what preparation left in it.
-
-    A store records absolute paths, so it is restored to the very path it was
-    built at rather than copied per cell.
-    """
-    if cell.store_copy:
-        clone_store(*cell.store_copy)
-        return
-    if not cell.store_archive or not cell.store_archive.is_file():
-        return
-    store = cell.store_archive.with_name(cell.store_archive.name[: -len("-prepared.tar")])
-    shutil.rmtree(store, ignore_errors=True)
-    store.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(cell.store_archive, "r") as tar:
-        # This suite wrote the archive from a store it had just prepared; the
-        # extraction filters exist for archives from elsewhere, and the
-        # default becomes a restrictive one in Python 3.14.
-        if sys.version_info >= (3, 12):
-            tar.extractall(store, filter="fully_trusted")
-        else:
-            tar.extractall(store)
-
-
 def with_own_store(cell: Cell, prepared: Path, copy: Path) -> Cell:
     """The cell, with a compile that starts from its own copy of ``prepared``.
 
-    Cells that share one store must compile one after the other. With a store
-    for each cell, several can compile at the same time. The only absolute
-    paths in a store are its roots, which the compiler writes again.
+    ``score`` weighs what a compile costs, so what one cell installs must not
+    be there for the next. The only absolute paths in a store are its roots,
+    which the compiler writes again.
     """
     command = [part.replace(str(prepared), str(copy)) for part in cell.compile_command] if cell.compile_command else None
     environment = {name: value.replace(str(prepared), str(copy)) for name, value in cell.compile_environment.items()}
-    return replace(cell, compile_command=command, compile_environment=environment, store_archive=None, store_copy=(prepared, copy))
+    return replace(cell, compile_command=command, compile_environment=environment, store_copy=(prepared, copy))
 
 
 def clone_store(prepared: Path, copy: Path) -> None:
@@ -1172,8 +1222,8 @@ def precompile_artifact(cell: Cell, cwd: Path, timeout_seconds: float) -> Option
     not the compiler under test, so a Wasm configuration names in
     ``precompile`` the command (``wasmtime compile``) that writes the
     machine code next to the artifact, and its ``run`` executes that file
-    with ``--allow-precompiled``. The step runs after the timed compile and
-    the strip, and is not part of ``compile_time``; ``artifact_size`` stays
+    with ``--allow-precompiled``. The step runs after the strip;
+    ``artifact_size`` stays
     the size of the stripped Wasm, not of the host-specific machine code.
     """
     if not cell.precompile_command or not cell.precompiled:
@@ -1249,7 +1299,7 @@ def measure_cells(
             output_file=cell.output_file,
         )
         if "metrics" in measurement:
-            measurement["metrics"].extend(compile_metrics(compile_result))
+            measurement["metrics"].extend(artifact_metrics(compile_result))
         base["measurement"] = measurement
         results.append(base)
     return results
@@ -1281,8 +1331,7 @@ def machine_load() -> Optional[float]:
 def contention_note(samples: Optional[List[Tuple[float, float]]]) -> Optional[str]:
     """Say when a measurement shared the machine, or nothing when it did not.
 
-    Compile time and run time are both published, and both move under
-    contention in a way that is indistinguishable afterwards from a change in
+    Run time is published, and it moves under contention in a way that is indistinguishable afterwards from a change in
     the compiler. The suite runs its measurements sequentially precisely so
     that nothing of its own competes -- but nothing stopped a second runner,
     an editor's language server or another build from doing so, and both
@@ -1381,19 +1430,19 @@ def _prepare_aihc_store(
     """Prepare runtimes, the core libraries and the core package, per build.
 
     ``aihc build`` resolves and installs the dependencies of a benchmark's
-    Cabal package itself, inside the timed compile. What it finds already in
-    the store it does not build again, so two sets are installed here first:
-    AIHC's own ``core-libs`` (``aihc-base`` and friends, the counterpart of
-    the packages GHC wires into the compiler) and the suite's core libraries
-    (``text``, ``containers``, ...; see ``_install_aihc_core``), which every
-    benchmark would otherwise rebuild at every profile. A benchmark's compile
-    time then covers its own code and the dependencies outside that set.
+    Cabal package itself. What it finds already in the store it does not
+    build again, and compiles that start at the same time cannot find what
+    the others are still building. So the two sets that nearly every
+    benchmark needs are installed here first: AIHC's own ``core-libs``
+    (``aihc-base`` and friends, the counterpart of the packages GHC wires
+    into the compiler) and the suite's core libraries (``text``,
+    ``containers``, ...; see ``_install_aihc_core``).
 
     Returns setup errors keyed by target. A target whose runtime or library
     preparation fails does not affect the others, so a missing Wasm sysroot
-    leaves the native and LLVM configurations measurable. The errors of core
-    libraries that the store does not have go to ``missing``: the timed
-    compiles then build these libraries, and their cost is not comparable.
+    leaves the native configurations measurable. The errors of core libraries
+    that the store does not have go to ``missing``: the compiles then build
+    these libraries, and ``score`` cannot compare what they cost.
     """
     builds = _configured_aihc_builds(config, platform_id)
     errors: Dict[str, str] = {}
@@ -1456,8 +1505,8 @@ def _prepare_aihc_store(
                 errors[target] = error
                 break
             if error:
-                # The timed compile builds it instead, as it did before this
-                # was prepared: slower and not comparable, but measurable.
+                # The compiles of the benchmarks build it instead: slower,
+                # but the programs can still be measured.
                 if missing is not None:
                     missing.append(error)
     core_package = config.get("_core_dir")
@@ -1468,8 +1517,7 @@ def _prepare_aihc_store(
             Path(core_package), compiler, worktree, store, target, garbage_collector, optimization, environment, timeout_seconds
         )
         if error:
-            # As above: the benchmarks then build the core libraries they
-            # use inside the timed compile.
+            # As above: the benchmarks then build the core libraries they use.
             print(f"warning: {error.splitlines()[0]}", file=sys.stderr)
             if missing is not None:
                 missing.append(error)
@@ -1538,18 +1586,25 @@ def prepare_ghc_core_stores(
     configurations: Iterable[Dict[str, Any]],
     timeout_seconds: float,
 ) -> Dict[str, Path]:
-    """A cabal store with the core libraries, per GHC configuration, archived.
+    """A cabal store with the core libraries, per GHC configuration.
 
-    Returns the archive (``_restore_store``'s input) by configuration id. A
+    Returns the stores by configuration id. Every benchmark of a configuration
+    builds into the same one, so its other dependencies are shared as well. A
     store is built by compiling the core package with the configuration's own
     compile command, so the libraries get exactly the flags a benchmark's
     plan asks for, and kept for as long as nothing it depends on changes: the
     command, the toolchains, the core package and the script that turns them
     into a cabal project. GHC cells are compiled only when no baseline can be
-    reused, so most commits build none of these.
+    reused, so most commits need none of these.
+
+    An archive beside the store keeps it as it was built, and every commit
+    starts from that. It also says that the store is complete. Cabal registers
+    a package after it moves it into the store, so a compile that is killed in
+    between leaves a store in which that package never works again. A store
+    records absolute paths, so it is restored to the path it was built at.
 
     A configuration whose store fails to build is left out, with a warning:
-    its cells compile the core libraries inside the timed compile, as before.
+    each of its cells then compiles all its dependencies into a store of its own.
     """
     core_package = config.get("_core_dir")
     if not core_package:
@@ -1558,9 +1613,9 @@ def prepare_ghc_core_stores(
     script = Path(__file__).resolve().parent / "scripts" / "compile_with_cabal.py"
     toolchains = os.environ.get("AIHC_BENCH_TOOLCHAINS", "")
     platform_values = config["platforms"][platform_id]
-    archives: Dict[str, Path] = {}
+    stores: Dict[str, Path] = {}
     for configuration in configurations:
-        if configuration["compiler_family"] != "ghc" or configuration["id"] in archives:
+        if configuration["compiler_family"] != "ghc" or configuration["id"] in stores:
             continue
         identity = hashlib.sha256(
             "\0".join(
@@ -1575,20 +1630,41 @@ def prepare_ghc_core_stores(
         ).hexdigest()[:12]
         directory = root / ".cache" / GHC_CORE_STORES / platform_id / f"{configuration['id']}-{identity}"
         store = directory / "store"
-        archive = store.with_name(f"{store.name}-prepared.tar")
+        archive = directory / "store-prepared.tar"
         if archive.is_file():
-            archives[configuration["id"]] = archive
+            _restore_store(archive, store)
+            stores[configuration["id"]] = store
             continue
         error = _build_ghc_core_store(configuration, core, directory, store, root, toolchains, platform_values, timeout_seconds)
         if error:
             print(f"warning: core libraries for {configuration['id']}: {error.splitlines()[0]}", file=sys.stderr)
             shutil.rmtree(directory, ignore_errors=True)
             continue
-        archives[configuration["id"]] = _archive_store(store) or archive
-        # The archive is what cells restore; the store itself is rebuilt from
-        # it before each compile.
+        _archive_store(store, archive)
+        stores[configuration["id"]] = store
         shutil.rmtree(directory / "build", ignore_errors=True)
-    return archives
+    return stores
+
+
+def _archive_store(store: Path, archive: Path) -> None:
+    """Write ``archive`` from a store, complete or not at all."""
+    incoming = archive.with_name(archive.name + ".incoming")
+    with tarfile.open(incoming, "w") as tar:
+        tar.add(store, arcname=".")
+    incoming.replace(archive)
+
+
+def _restore_store(archive: Path, store: Path) -> None:
+    shutil.rmtree(store, ignore_errors=True)
+    store.mkdir(parents=True)
+    with tarfile.open(archive, "r") as tar:
+        # This suite wrote the archive from a store it had just built; the
+        # extraction filters exist for archives from elsewhere, and the
+        # default becomes a restrictive one in Python 3.14.
+        if sys.version_info >= (3, 12):
+            tar.extractall(store, filter="fully_trusted")
+        else:
+            tar.extractall(store)
 
 
 def _build_ghc_core_store(
@@ -1611,6 +1687,8 @@ def _build_ghc_core_store(
         "artifact": str(directory / "program"),
         "artifact_dir": str(directory),
         "toolchains": toolchains,
+        # The stores are built one after the other.
+        "threads": str(os.cpu_count() or 1),
         **{key: str(value) for key, value in platform_values.items()},
     }
     try:
@@ -1629,22 +1707,21 @@ def _build_ghc_core_store(
     return None
 
 
-def with_ghc_core_stores(cells: Iterable[Cell], archives: Dict[str, Path], core_package: Optional[str]) -> List[Cell]:
+def with_ghc_core_stores(cells: Iterable[Cell], stores: Dict[str, Path], core_package: Optional[str]) -> List[Cell]:
     """Point each GHC cell at its configuration's prepared store.
 
-    The cell compiles against the store restored from the archive, with the
-    core libraries pinned to what it holds (``--core-freeze``); a cell whose
-    configuration has no store keeps its private one.
+    The cell compiles against that store, with the core libraries pinned to
+    what it holds (``--core-freeze``); a cell whose configuration has no store
+    keeps its private one.
     """
     attached = []
     for cell in cells:
-        archive = archives.get(cell.configuration["id"])
-        if cell.configuration["compiler_family"] != "ghc" or not cell.compile_command or archive is None or not core_package:
+        store = stores.get(cell.configuration["id"])
+        if cell.configuration["compiler_family"] != "ghc" or not cell.compile_command or store is None or not core_package:
             attached.append(cell)
             continue
-        store = archive.with_name(archive.name[: -len("-prepared.tar")])
         command = [*cell.compile_command, "--store-dir", str(store), "--core-freeze", str(Path(core_package) / "cabal.project.freeze")]
-        attached.append(replace(cell, compile_command=command, store_archive=archive))
+        attached.append(replace(cell, compile_command=command))
     return attached
 
 
@@ -1654,11 +1731,9 @@ def with_ghc_core_stores(cells: Iterable[Cell], archives: Dict[str, Path], core_
 #: ``compile_with_cabal`` keeps them installed -- and AIHC's own lock marks
 #: the same set ``"source": "core"``.
 #:
-#: Only ``aihc-base`` used to be prepared, which put the rest inside the timed
-#: compile: a benchmark reaching ``bytestring`` pulled in ``aihc-internal``
-#: and ``aihc-template-haskell``, about 11 MB of core library, and rebuilt
-#: them for every cell. AIHC was charged for work GHC gets free, and charged
-#: for it twelve times a commit.
+#: All of them are prepared, not only ``aihc-base``: a benchmark that reaches
+#: ``bytestring`` pulls in ``aihc-internal`` and ``aihc-template-haskell``,
+#: and compiles that start together would each build them.
 CORE_BASE_PACKAGE = "aihc-base"
 
 

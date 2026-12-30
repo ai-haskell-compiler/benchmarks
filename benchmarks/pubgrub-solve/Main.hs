@@ -124,29 +124,23 @@ checksum count = foldl' step (Right 14695981039346656037) [0 .. count - 1]
 work :: String -> String -> Maybe (Int, Word64)
 work backend profile
   | backend == "native" = lookup profile native >>= withChecksum
-  | backend == "llvm" = lookup profile llvm >>= withChecksum
   | backend == "wasm" = lookup profile wasm >>= withChecksum
   | otherwise = Nothing
   where
     native = [("O0", 84), ("O1", 1820), ("O2", 2385), ("Os", 257)]
-    llvm = [("O0", 21), ("O1", 1802), ("O2", 2413), ("Os", 238)]
     wasm = [("O0", 16), ("O1", 590), ("O2", 873), ("Os", 48)]
     withChecksum n = (,) n <$> lookup n checksums
 
 checksums :: [(Int, Word64)]
 checksums =
   [ (16, 1286861817638841957),
-    (21, 14314783863564026284),
     (48, 10198406346857061875),
     (84, 1814792474558324814),
-    (238, 12905672794516530725),
     (257, 10232228881505056638),
     (590, 13963330651850972121),
     (873, 17626551918583531882),
-    (1802, 12359792640443182431),
     (1820, 2928145655469896954),
-    (2385, 4322252904419971611),
-    (2413, 4545819611987932962)
+    (2385, 4322252904419971611)
   ]
 
 main :: IO ()
@@ -157,7 +151,7 @@ main = do
     ["--stats", value] | Just n <- readMaybe value, n > 0 -> mapM_ (print . stats) [0 .. n - 1]
     [profile, backend] | Just (n, expected) <- work backend profile ->
       if checksum n == Right expected then putStrLn "ok" else die "checksum mismatch"
-    _ -> die "usage: pubgrub-solve <O0|O1|O2|Os> <native|llvm|wasm> | --print <positive instance count> | --stats <positive instance count>"
+    _ -> die "usage: pubgrub-solve <O0|O1|O2|Os> <native|wasm> | --print <positive instance count> | --stats <positive instance count>"
   where
     stats i = case solve (instance' i) of
       Solved _ conflicts -> (i, True, conflicts)

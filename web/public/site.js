@@ -2,7 +2,7 @@
 
 export const GITHUB = "https://github.com/ai-haskell-compiler/aihc";
 
-const TIME_METRICS = new Set(["wall_time", "cpu_time", "gc_time", "gc_max_pause", "compile_time"]);
+const TIME_METRICS = new Set(["wall_time", "cpu_time", "gc_time", "gc_max_pause"]);
 const BYTE_METRICS = new Set(["peak_rss", "peak_heap", "allocated_bytes", "artifact_size"]);
 
 export const METRIC_LABELS = {
@@ -16,17 +16,14 @@ export const METRIC_LABELS = {
   gc_count: "GC count",
   gc_time: "GC time",
   gc_max_pause: "Longest GC pause",
-  compile_time: "Compile time",
   artifact_size: "Artifact size",
 };
 
 /** Series identity: compiler family and backend decide the hue; the profile decides the dash. */
 export const SERIES_SLOTS = [
   { key: "aihc-native", label: "AIHC native", css: "--series-aihc-native" },
-  { key: "aihc-llvm", label: "AIHC LLVM", css: "--series-aihc-llvm" },
   { key: "aihc-wasm", label: "AIHC Wasm", css: "--series-aihc-wasm" },
   { key: "ghc-native", label: "GHC native", css: "--series-ghc-native" },
-  { key: "ghc-llvm", label: "GHC LLVM", css: "--series-ghc-llvm" },
 ];
 
 export function seriesKey(entry) {

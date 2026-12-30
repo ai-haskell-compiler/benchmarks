@@ -3,12 +3,10 @@
 
 Invoked as the ``compile`` command for GHC configurations in
 ``benchmark.json``. Unlike the old single-file ``ghc`` invocation, this runs
-a real ``cabal build`` against the benchmark's own ``cabal.project.freeze``,
-so dependency resolution and dependency compilation are included in the
-wall-clock time the runner measures around this whole process. That also
-means a private ``--store-dir`` per configuration: sharing the user's store
-would let the first configuration pay for the dependencies and the rest
-measure only the benchmark.
+a real ``cabal build`` against the benchmark's own ``cabal.project.freeze``.
+The dependencies go to ``--store-dir``, which the runner shares between the
+benchmarks of a configuration. Several of these builds use it at the same
+time: cabal puts a finished package into its store with a rename, under a lock.
 
 A generated, out-of-tree project file (rather than editing the benchmark's
 own ``cabal.project``) keeps the checked-in benchmark directory untouched and
@@ -36,14 +34,12 @@ shipped them, at the profile's optimization level
 the level its own release was built with, so an ``O0`` profile otherwise
 linked an optimized ``text`` and ``containers`` while AIHC compiled its
 equivalents at ``-O0``. ``base`` and the rest of ``WIRED_IN_PACKAGES`` cannot
-move. The rebuild happens inside the timed compile, where every other
-dependency is built, unless the library is one of the core libraries.
+move.
 
-The core libraries (``--core-freeze``, the suite's ``core`` package) are the
-exception. The runner installs them into ``--store-dir`` before the clock
-starts, and this script pins them to the versions installed there, so a
-benchmark that uses ``text`` finds it already built and is timed on its own
-code and its other dependencies.
+The runner installs the core libraries (``--core-freeze``, the suite's
+``core`` package) into ``--store-dir`` first, and this script pins them to the
+versions installed there, so a benchmark that uses ``text`` finds it already
+built.
 
 The toolchain's ``ghc-pkg`` and ``hsc2hs`` are always passed explicitly, and
 the same tools are also put on ``PATH`` under their bare names. Cabal
@@ -71,21 +67,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 from aihc_bench.freeze import parse_freeze, parse_freeze_flags  # noqa: E402
-
-#: Run GHC itself with every core available.  ``-N`` alone needs the threaded
-#: RTS, which every GHC the suite measures is built with.
-RTS_OPTIONS = "+RTS -N -RTS"
-
-# Cabal builds independent packages in parallel by default, but each GHC
-# compiles its package's modules one at a time, so a package with many modules
-# (or a dependency chain) leaves most cores idle; AIHC uses every core through
-# ``+RTS -N``. ``semaphore`` hands GHC a jobserver semaphore (``-jsem``) shared
-# with cabal's package jobs, so modules compile in parallel without N packages
-# each claiming N cores. Neither field is part of a unit id, so the prepared
-# core store is still reused. On a 12-core Mac this cut GHC native -O2 compile
-# time by about a third for arithmoi-factorise and a quarter for
-# rasterific-scene.
-PARALLELISM = "jobs: $ncpus\nsemaphore: True\n"
 
 # The cabal -O level for each benchmark profile. GHC has no size-oriented
 # level, so the Os profile records what GHC produces at -O1.
@@ -125,6 +106,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--cabal", default="cabal", help="cabal-install binary (default: cabal on PATH)")
     parser.add_argument("--optimization", required=True, choices=["O0", "O1", "O2", "Os"], help="benchmark profile; GHC has no size level, so Os builds with -O1")
     parser.add_argument("--ghc-option", action="append", default=[], help="extra -f.../-rtsopts flag, repeatable")
+    parser.add_argument("--jobs", type=int, default=1, help="packages to build at the same time")
     parser.add_argument("--store-dir", type=Path, help="cabal store (default: <build-dir>/store)")
     parser.add_argument("--core-freeze", type=Path, help="freeze file of the core libraries prepared in --store-dir")
     args = parser.parse_args(argv)
@@ -154,9 +136,7 @@ def installed_packages(ghc_pkg: Path) -> set[str]:
 def global_packages(ghc_pkg: Path) -> dict[str, tuple[str, list[str]]]:
     """``name -> (version, dependency names)`` for the compiler's global database.
 
-    Cached: the project file is generated inside the timed compile, and
-    ``compile_time`` should not carry an interrogation of the compiler for
-    every caller that needs the shipped set.
+    Cached, because every caller that needs the shipped set asks.
     """
     dump = subprocess.run([str(ghc_pkg), "dump", "--global"], capture_output=True, text=True, check=True).stdout
     blocks = []
@@ -215,8 +195,7 @@ def boot_library_packages(ghc_pkg: Path) -> dict[str, str]:
     GHC ships these compiled at the level its own release was built with, so
     an ``O0`` profile linked an optimized ``text`` and ``containers`` while
     AIHC compiled its equivalents at the profile's level. Rebuilding them from
-    source puts both compilers on the same footing, and both are timed doing
-    it. ``base``, ``ghc-prim`` and the rest of ``WIRED_IN_PACKAGES`` cannot
+    source puts both compilers on the same footing. ``base``, ``ghc-prim`` and the rest of ``WIRED_IN_PACKAGES`` cannot
     move -- they are the compiler, not a dependency of the benchmark -- so a
     benchmark that only uses ``base`` is unaffected.
     """
@@ -290,16 +269,14 @@ def package_stanza(ghc_level: str, ghc_options: list[str]) -> str:
 
     Cabal's command-line ``-O`` and ``--ghc-options`` configure local packages
     only. Each dependency was handed ``--enable-optimization`` (``-O1``)
-    whatever the profile said, and none of them ever saw ``-fllvm``, so a
-    benchmark whose work sits in a Hackage dependency (``snappy-hs``,
-    ``aihc-cpp``) was measured at ``-O1`` through the native backend in every
-    profile and configuration. A ``package *`` stanza is per-package
+    whatever the profile said, so a benchmark whose work sits in a Hackage
+    dependency (``snappy-hs``, ``aihc-cpp``) was measured at ``-O1`` in every
+    profile. A ``package *`` stanza is per-package
     configuration and does reach dependencies; it is part of their unit id,
-    so each profile and backend gets its own store entry rather than reusing
-    another's.
+    so each profile gets its own store entry rather than reusing another's.
     """
-    options = " ".join([*ghc_options, RTS_OPTIONS])
-    return f"package *\n  optimization: {ghc_level[1:]}\n  ghc-options: {options}\n"
+    stanza = f"package *\n  optimization: {ghc_level[1:]}\n"
+    return stanza + (f"  ghc-options: {' '.join(ghc_options)}\n" if ghc_options else "")
 
 
 def core_constraints(core_freeze: Path, bound: set[str]) -> tuple[list[str], set[str]]:
@@ -309,7 +286,7 @@ def core_constraints(core_freeze: Path, bound: set[str]) -> tuple[list[str], set
     holds: same version, flags and dependencies. The boot libraries among the
     core set would otherwise be solved afresh per benchmark (``boot_constraints``
     leaves their version open), so a benchmark could pick a different ``text``
-    and rebuild it inside the timed compile. Returns the constraints and the
+    and rebuild it. Returns the constraints and the
     names they cover, which the benchmark's own pins then leave alone.
 
     A core library the compiler cannot let go of (``bound``: GHC 9.14.1's
@@ -361,7 +338,7 @@ def project_body(args: argparse.Namespace) -> str:
         contents.append(f"allow-newer: {boot_allow_newer(boot_libraries, bound)}\n")
     if index_state:
         contents.append(f"index-state: {index_state}\n")
-    contents.append(PARALLELISM)
+    contents.append(f"jobs: {args.jobs}\n")
     # Last: a ``package`` stanza is indentation-delimited, so anything written
     # after it would have to stay unindented to remain a top-level field.
     contents.append(package_stanza(args.ghc_level, args.ghc_option))
@@ -393,15 +370,11 @@ def cabal_command(args: argparse.Namespace, project_file: Path, verb: str) -> li
     """
     return [
         args.cabal,
-        # A private store per configuration.  The shared user-wide store hands
-        # every configuration after the first its dependencies already
-        # compiled, so compile time would describe the benchmark alone for
-        # some configurations and the benchmark plus its dependencies for
-        # others; concurrent configurations also raced to create the shared
-        # store's package db ("cannot create: ... package.db already exists").
+        # Never the user-wide store: a store that several builds start to use
+        # at the same time must have its package db already ("cannot create:
+        # ... package.db already exists"). The one the runner prepares with
+        # the core libraries has it, and without that the store is private.
         # This is a global flag, so it precedes the verb.
-        # The runner may pass a store it prepared with the core libraries
-        # (``--store-dir``) and restores before every compile.
         f"--store-dir={args.store_dir}",
         verb,
         f"--project-file={project_file}",

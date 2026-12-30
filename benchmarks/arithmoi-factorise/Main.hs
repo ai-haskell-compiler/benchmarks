@@ -14,6 +14,6 @@ main = do
   args <- getArgs
   batch <- case args of
     [profile, backend] | Just batch <- cases backend profile -> pure batch
-    _ -> die "usage: arithmoi-factorise <O0|Os|O1|O2> <native|llvm|wasm>"
+    _ -> die "usage: arithmoi-factorise <O0|Os|O1|O2> <native|wasm>"
   ok <- evaluate (all checkCase batch)
   if ok then putStrLn "ok" else die "fail"

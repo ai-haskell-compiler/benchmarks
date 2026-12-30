@@ -5,8 +5,6 @@ import unittest
 from pathlib import Path
 
 from aihc_bench.scripts.compile_with_cabal import (
-    PARALLELISM,
-    RTS_OPTIONS,
     boot_allow_newer,
     boot_constraints,
     cabal_command,
@@ -161,8 +159,8 @@ class CompileWithCabalTests(unittest.TestCase):
                 )
                 + "\n"
                 "index-state: hackage.haskell.org 2026-09-10T11:00:24Z\n"
-                f"{PARALLELISM}"
-                f"package *\n  optimization: 1\n  ghc-options: {RTS_OPTIONS}\n",
+                "jobs: 1\n"
+                "package *\n  optimization: 1\n",
             )
 
     def test_only_the_compiler_bound_packages_stay_installed(self):
@@ -259,12 +257,10 @@ class CompileWithCabalTests(unittest.TestCase):
         benchmark's work is -- were measured at -O1 in all four profiles. A
         ``package *`` stanza is per-package configuration and does reach them.
         """
-        self.assertEqual(package_stanza("O0", []), f"package *\n  optimization: 0\n  ghc-options: {RTS_OPTIONS}\n")
-        # -fllvm never reached a dependency either, so the LLVM configurations
-        # were compiling snappy-hs and aihc-cpp through the native backend.
+        self.assertEqual(package_stanza("O0", []), "package *\n  optimization: 0\n")
         self.assertEqual(
-            package_stanza("O2", ["-fllvm", "-rtsopts"]),
-            f"package *\n  optimization: 2\n  ghc-options: -fllvm -rtsopts {RTS_OPTIONS}\n",
+            package_stanza("O2", ["-fasm", "-rtsopts"]),
+            "package *\n  optimization: 2\n  ghc-options: -fasm -rtsopts\n",
         )
 
     def test_the_stanza_closes_the_generated_project(self):
@@ -278,22 +274,23 @@ class CompileWithCabalTests(unittest.TestCase):
             fake_ghc_pkg_dump(root, "ghc-pkg-9.14.1")
             args = parse_args(["--source", str(source), "--build-dir", str(root / "build"), "--artifact", str(root / "out"), "--exe", "pkg", "--ghc", str(root / "ghc-9.14.1"), "--optimization", "O0"])
             lines = generate_project_file(args).read_text(encoding="utf-8").splitlines()
-            self.assertEqual(lines[-3], "package *")
-            self.assertTrue(all(line.startswith("  ") for line in lines[-2:]), lines[-2:])
+            self.assertEqual(lines[-2], "package *")
+            self.assertTrue(all(line.startswith("  ") for line in lines[-1:]), lines[-1:])
 
-    def test_ghc_compiles_modules_in_parallel(self):
-        """Cabal hands GHC a shared job semaphore, as top-level fields that
-        stay outside the ``package *`` stanza."""
+    def test_a_build_uses_its_share_of_the_cores(self):
+        """The runner compiles several programs at once. Cabal's own job
+        semaphore cannot be used for that: builds that run at the same time
+        pick its name from a few dozen and fail when they pick the same."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "pkg"
             source.mkdir()
             fake_ghc_pkg_dump(root, "ghc-pkg-9.14.1")
-            args = parse_args(["--source", str(source), "--build-dir", str(root / "build"), "--artifact", str(root / "out"), "--exe", "pkg", "--ghc", str(root / "ghc-9.14.1"), "--optimization", "O0"])
+            args = parse_args(["--source", str(source), "--build-dir", str(root / "build"), "--artifact", str(root / "out"), "--exe", "pkg", "--ghc", str(root / "ghc-9.14.1"), "--optimization", "O0", "--jobs", "3"])
             lines = generate_project_file(args).read_text(encoding="utf-8").splitlines()
             stanza = lines.index("package *")
-            self.assertIn("jobs: $ncpus", lines[:stanza])
-            self.assertIn("semaphore: True", lines[:stanza])
+            self.assertIn("jobs: 3", lines[:stanza])
+            self.assertNotIn("semaphore: True", lines)
 
     def test_list_bin_repeats_the_build_configuration(self):
         args = parse_args(["--source", "/src", "--build-dir", "/build", "--artifact", "/out", "--exe", "pkg", "--ghc", "/t/bin/ghc-9.14.1-wasm", "--optimization", "Os", "--ghc-option=-rtsopts"])
@@ -356,12 +353,6 @@ class CompileWithCabalTests(unittest.TestCase):
                 ["any.bytestring source", "any.text source", "any.bytestring ==0.12.3.0", "any.text ==2.1.4", "any.snappy-hs ==0.1.2.0"],
             )
             self.assertIn("index-state: hackage.haskell.org 2026-11-23T12:42:18Z\n", project)
-
-    def test_ghc_is_given_the_whole_machine(self):
-        """Compile time is measured multithreaded, so GHC itself runs with -N,
-        for every package in the plan rather than the benchmark alone."""
-        self.assertEqual(RTS_OPTIONS, "+RTS -N -RTS")
-        self.assertTrue(package_stanza("O2", []).endswith(f"  ghc-options: {RTS_OPTIONS}\n"))
 
     def test_the_toolchain_is_on_path_under_bare_names(self):
         """Cabal falls back to bare names for lookups --with-* does not cover.

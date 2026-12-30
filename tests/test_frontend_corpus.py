@@ -95,7 +95,7 @@ test-suite ignored
         path = self.root / "workloads.json"
         path.write_text(json.dumps(cells))
         corpus.write_workloads(path, self.out)
-        self.assertEqual(len((self.out / "workloads.tsv").read_text().splitlines()), 24)
+        self.assertEqual(len((self.out / "workloads.tsv").read_text().splitlines()), 16)
         for field, value, message in [("modules", total + 1, "prefix length"), ("modules", 1, "splits a dependency"),
                                       ("iterations", 0, "positive integer"), ("expected", "two\nlines", "single-line")]:
             with self.subTest(field=field, value=value):

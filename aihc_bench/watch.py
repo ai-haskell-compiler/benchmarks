@@ -152,7 +152,7 @@ def explain(plan: Dict[str, Any], ref: str = "origin/main", since: Optional[str]
 
 
 def format_metric(metric: str, value: float) -> str:
-    if metric in {"wall_time", "compile_time"}:
+    if metric == "wall_time":
         seconds = value / 1e9
         return f"{seconds * 1000:.1f} ms" if seconds < 1 else f"{seconds:.2f} s"
     if metric.endswith("bytes") or metric == "artifact_size":

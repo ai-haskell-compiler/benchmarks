@@ -27,7 +27,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tupl
 from .git_history import GitError, create_worktree, remove_worktree
 from .measurement import INVOCATION_METRICS, _sample_record, run_status
 from .process import ProcessMeasurement, run_measured
-from .runner import Cell, build_cells, compile_cells, compiler_root, _archive_store, _prepare_aihc_store, with_own_store
+from .runner import Cell, build_cells, compile_cells, compile_parallelism, compiler_root, release_cache_directory, _prepare_aihc_store, with_own_store
 from .toolchain import CompilerDoesNotBuild, build_compiler
 from .schema import new_run_id, utc_now
 from .wasm_sysroot import wasm_environment_for_commit
@@ -115,14 +115,22 @@ def prepare_side(
     root: Path,
     aihc_repository: Path,
     log: Callable[[str], None],
+    jobs: int = 0,
 ) -> List[Tuple[Cell, Dict[str, Any]]]:
-    """Build the compiler for one side and compile every selected cell."""
+    """Build the compiler for one side and compile every selected cell, ``jobs`` at the same time."""
+    jobs, threads = compile_parallelism(jobs, len(config["benchmarks"]) * len(config["configurations"]))
     if side.owned and side.sha:
         create_worktree(aihc_repository, side.worktree, side.sha)
     with applied_environment(side_environment(side, config, root, aihc_repository)):
-        cells = build_side_cells(side, config, platform_id, root, log)
-        log(f"[{side.label}] compiling {len(cells)} cells")
-        compiled = compile_cells(cells, root, float(config["measurement"]["compile_timeout_seconds"]))
+        cells = build_side_cells(side, config, platform_id, root, log, threads=threads)
+        log(f"[{side.label}] compiling {len(cells)} cells, {jobs} at the same time")
+        compiled = compile_cells(
+            cells,
+            root,
+            float(config["measurement"]["compile_timeout_seconds"]),
+            jobs=jobs,
+            release_caches=release_cache_directory(root, side.worktree),
+        )
     for cell, outcome in compiled:
         if outcome["status"] != "compiled":
             log(f"[{side.label}] {cell.benchmark['id']} / {cell.configuration['id']}: {outcome['status']} {outcome.get('reason', '')}".rstrip())
@@ -163,13 +171,15 @@ def build_side_cells(
     root: Path,
     log: Callable[[str], None],
     isolated: bool = False,
+    threads: Optional[int] = None,
 ) -> List[Cell]:
     """Build the compiler of one side, prepare its store, and give its cells.
 
     With ``isolated``, the cells use copies of the compiler and of a checkout
     that this command did not make. The paths of the two sides then have the
     same length, and an edit during the measurement has no effect. Each cell
-    also has its own copy of the store, so several can compile at one time.
+    also has its own copy of the store, so what one compile installs does not
+    make the next one cheaper. ``threads`` is that of ``build_cells``.
     """
     timeout = float(config["setup_timeout_seconds"])
     if side.compiler is not None:
@@ -188,8 +198,8 @@ def build_side_cells(
             checkout = copy_of_checkout(side.worktree, root / ".cache" / "compare" / _side_key(side))
     store = root / ".cache" / "compare-stores" / _side_key(side)
     # A store that an earlier comparison left has the dependencies of its
-    # benchmarks. Each compile must build them, so the store starts empty and
-    # each compile starts from the prepared store.
+    # benchmarks. The compiles of ``score`` must build them, and the compiler
+    # of a side without a commit changes, so the store starts empty.
     shutil.rmtree(store, ignore_errors=True)
     # The score compares the cost of the compiles. If the store does not have a
     # core library, each compile of this side builds it, and the score is wrong.
@@ -200,7 +210,6 @@ def build_side_cells(
         raise CompareError(f"[{side.label}] the store does not have all core libraries, thus the score would be wrong:\n" + "\n".join(missing))
     for target, detail in setup_errors.items():
         log(f"[{side.label}] runtime for {target} unavailable: {detail.splitlines()[0]}")
-    archive = None if isolated else _archive_store(store)
     log(f"[{side.label}] the store is ready")
     cells = build_cells(
         config,
@@ -211,7 +220,7 @@ def build_side_cells(
         {benchmark["id"]: "compare" for benchmark in config["benchmarks"]},
         aihc_store=store,
         aihc_setup_errors=setup_errors,
-        store_archive=archive,
+        threads=threads,
         compiler=program,
     )
     if isolated:
@@ -395,11 +404,12 @@ def run_compare(
     rounds: int,
     invoke: Callable[..., ProcessMeasurement] = run_measured,
     log: Callable[[str], None] = print,
+    jobs: int = 0,
 ) -> Dict[str, Any]:
     compiled: List[List[Tuple[Cell, Dict[str, Any]]]] = []
     try:
         for side in sides:
-            compiled.append(prepare_side(side, config, platform_id, root, aihc_repository, log))
+            compiled.append(prepare_side(side, config, platform_id, root, aihc_repository, log, jobs))
         results = measure_interleaved((compiled[0], compiled[1]), config, root, rounds, invoke=invoke, log=log)
     finally:
         for side in sides:

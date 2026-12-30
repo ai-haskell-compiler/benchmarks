@@ -2,8 +2,8 @@
 # Benchmark only while this machine's CI runners are idle.
 #
 # The machine hosts eight self-hosted GitHub Actions runners. A CI job landing
-# mid-measurement competes for the whole machine, and compile time and wall
-# time both move -- indistinguishable, afterwards, from a real regression. So
+# mid-measurement competes for the whole machine, and wall time moves
+# -- indistinguishable, afterwards, from a real regression. So
 # measurement is confined to the window when CI is quiet.
 #
 # One commit is measured per iteration rather than `run --all`, so the window

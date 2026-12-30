@@ -17,8 +17,7 @@ apply unless stated otherwise.
 - Four optimization profiles: `O0`, `O1`, `O2` and `Os`. All are measured for
   every commit; GHC's `Os` builds with `-O1` since GHC has no size level.
 - Metrics per invocation: wall time, CPU time (user + system), peak RSS, peak
-  heap, bytes allocated, GC count. Per compile: compile wall time and artifact
-  size. Peak heap and allocation counters come from a runtime stats hook that
+  heap, bytes allocated, GC count. Per compile: artifact size. Peak heap and allocation counters come from a runtime stats hook that
   AIHC will gain; older commits report them as unavailable.
 - Time series are keyed by a machine ID derived from the CPU model and a
   hashed hardware identifier, not by an environment fingerprint.
@@ -86,9 +85,9 @@ The versioned envelope is kept. Changes for `schema_version: 2`:
 - Add optional `runtime_stats` to every sample: `peak_heap_bytes`,
   `allocated_bytes`, `gc_count`, `gc_time_ns`. Absent when the runtime did not
   report them.
-- Add `compile.wall_time_ns` and `compile.artifact_bytes`.
+- Add `compile.artifact_bytes`.
 - Add `metrics[]` entries for `cpu_time`, `peak_heap`, `allocated_bytes`,
-  `gc_count`, `compile_time`, `artifact_size`. The estimate for each is the
+  `gc_count`, `artifact_size`. The estimate for each is the
   median of the stable buckets, except `allocated_bytes` and `gc_count`, which
   are deterministic and assert that all samples agree.
 - Change the `wall_time` estimate from the pooled mean of the last two buckets
@@ -225,14 +224,13 @@ with `Os` mapped to `-O1`. AIHC passes the matching flag to `aihc build`,
 where `-O2` and `-Os` also compile the whole program at once.
 
 Artifacts are stripped before `artifact_size` is recorded (`llvm-strip`, or
-`wasm-tools strip --all` for Wasm including AIHC's component output), outside
-the timed compile.
+`wasm-tools strip --all` for Wasm including AIHC's component output).
 
 One GHC release is measured, and every GHC configuration is a baseline. The
-GHC 9.14.1 native, LLVM and Wasm configurations carry `baseline: true`, and
+GHC 9.14.1 native and Wasm configurations carry `baseline: true`, and
 the overview and the timeline's ratio view divide each AIHC configuration by
 the baseline with the same backend and profile, so the GHC side is exactly
-the twelve cells the twelve AIHC cells are divided by. The Wasm baseline is
+the eight cells the eight AIHC cells are divided by. The Wasm baseline is
 the `ghc-wasm-meta` cross-compiler (`wasm32-wasi`, native bignum); AIHC
 targets `wasm32-wasip3`, so the ratio includes the two WASI host interfaces'
 startup costs, though not Wasmtime's code generation: both artifacts are
@@ -249,9 +247,9 @@ aihc-bench doctor    [--machine <id>]          print or override machine ID
 aihc-bench plan      [--fetch]                 show coverage and next commit
 aihc-bench run       [--all] [--until HH:MM] [--upload] [--jobs N]
 aihc-bench compare   <A> <B> [--worktree PATH] [--bench ID...] [--profile O0|O1|O2|Os]
-                     [--config ID...] [--rounds N] [--markdown]
+                     [--config ID...] [--rounds N] [--jobs N] [--markdown]
 aihc-bench score     <A> <B> --level O0|O1|O2|Os... [--worktree PATH] [--bench ID... | --quick]
-                     [--backend native|llvm|wasm] [--rounds N] [--compile-rounds N] [--jobs N]
+                     [--backend native|wasm] [--rounds N] [--compile-rounds N] [--jobs N]
                      [--compiler PATH] [--fresh-baseline]
                      [--minimum-effect PERCENT] [--markdown] [--json]
 aihc-bench upload    [--dry-run]
@@ -360,8 +358,7 @@ All responses are JSON with `Cache-Control: public, max-age=300` except upload.
 ```text
 GET  /api/overview
   For each machine: latest measured HEAD, AIHC/GHC ratio per benchmark,
-  backend, profile and headline metric (wall time, compile time, artifact
-  size), coverage fraction, last upload time.
+  backend, profile and headline metric (wall time, artifact size), coverage fraction, last upload time.
 
 GET  /api/series?machine=&benchmark=&metric=&profile=
   Arrays of {ordinal, sha, estimate, status} per configuration, plus
@@ -387,9 +384,9 @@ Four pages, vanilla JavaScript, uPlot for charts. Comparing two arbitrary
 commits is a CLI-only feature; the site links commits to their parents instead.
 
 - **Overview** (`/`): the `/api/overview` scorecard. A backend switcher
-  (native, LLVM, Wasm) and one card per machine with four headline ratios as
-  geometric means over the suite: artifact size at `-Os`, compile time at
-  `-O0`, runtime at `-O1` and runtime at `-O2`. Profiles AIHC does not
+  (native, Wasm) and one card per machine with three headline ratios as
+  geometric means over the suite: artifact size at `-Os`, runtime at `-O1` and
+  runtime at `-O2`. Profiles AIHC does not
   measure yet show a dash. The per-benchmark table sits behind a disclosure.
 - **Timeline** (`/timeline`): x-axis is commit ordinal, one line per
   configuration, machine and profile toggles, log scale toggle, ratio to the

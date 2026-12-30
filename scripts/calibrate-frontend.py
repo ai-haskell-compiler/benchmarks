@@ -36,7 +36,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--phase', choices=['resolve', 'tc'], required=True)
     parser.add_argument('--profile', choices=['O0', 'Os', 'O1', 'O2'], required=True)
-    parser.add_argument('--backend', choices=['native', 'llvm', 'wasm'], required=True)
+    parser.add_argument('--backend', choices=['native', 'wasm'], required=True)
     parser.add_argument('--corpus', type=Path, required=True)
     parser.add_argument('--workloads', type=Path, default=ROOT / 'corpus/frontend/workloads.json')
     parser.add_argument('--target', type=float, default=0.5)

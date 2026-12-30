@@ -145,7 +145,7 @@ runWorkload phase sweep = do
       let selection = (if flag == "--exact-packages" then ExactPackages else WithPrelude) (T.splitOn "," (T.pack roots))
       result <- repeatSweep corpus selection count Nothing
       putStrLn result
-    _ -> die "usage: frontend-bench <corpus> <O0|Os|O1|O2> <native|llvm|wasm> | <corpus> --modules <count> --repeat <count> | <corpus> <--packages|--exact-packages> <comma-separated names> --repeat <count>"
+    _ -> die "usage: frontend-bench <corpus> <O0|Os|O1|O2> <native|wasm> | <corpus> --modules <count> --repeat <count> | <corpus> <--packages|--exact-packages> <comma-separated names> --repeat <count>"
   where
     positiveCount :: String -> IO Int
     positiveCount value = case readMaybe value of

@@ -48,27 +48,21 @@ checksum count = go 1 14695981039346656037
 work :: String -> String -> Maybe (Int, Word64)
 work backend profile
   | backend == "native" = lookup profile native >>= withChecksum
-  | backend == "llvm" = lookup profile llvm >>= withChecksum
   | backend == "wasm" = lookup profile wasm >>= withChecksum
   | otherwise = Nothing
   where
     native = [("O0", 1504), ("O1", 25902), ("O2", 34734), ("Os", 4899)]
-    llvm = [("O0", 375), ("O1", 14740), ("O2", 21891), ("Os", 4661)]
     wasm = [("O0", 292), ("O1", 5923), ("O2", 9276), ("Os", 1016)]
     withChecksum count = (,) count <$> lookup count checksums
 
 checksums :: [(Int, Word64)]
 checksums =
   [ (292, 1142319073169751143),
-    (375, 6158949966968805830),
     (1016, 11700083183939117882),
     (1504, 9532587057381729586),
-    (4661, 3187527830397009299),
     (4899, 4193044247811920425),
     (5923, 4638040400181265627),
     (9276, 4039269100543265233),
-    (14740, 3726181757161635398),
-    (21891, 2782116311488028193),
     (25902, 9391767469005012270),
     (34734, 7514577857681166478)
   ]
@@ -80,4 +74,4 @@ main = do
     ["--print", value] | Just count <- readMaybe value, count > 0 -> print (checksum count)
     [profile, backend] | Just (count, expected) <- work backend profile ->
       if checksum count == expected then putStrLn "ok" else die "checksum mismatch"
-    _ -> die "usage: regex-log-extract <O0|O1|O2|Os> <native|llvm|wasm> | --print <positive line count>"
+    _ -> die "usage: regex-log-extract <O0|O1|O2|Os> <native|wasm> | --print <positive line count>"
