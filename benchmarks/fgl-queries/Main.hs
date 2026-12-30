@@ -24,8 +24,6 @@ workSize :: String -> String -> Maybe Sizes
 workSize backend profile
   | backend == "native" =
       lookup profile [("O0", Sizes 32 23 4 12 2), ("Os", Sizes 80 50 10 27 4), ("O1", Sizes 211 156 23 78 8), ("O2", Sizes 300 171 46 98 28)]
-  | backend == "llvm" =
-      lookup profile [("O0", Sizes 1 1 1 1 1), ("Os", Sizes 76 47 9 25 4), ("O1", Sizes 196 145 22 72 7), ("O2", Sizes 300 161 43 93 27)]
   | backend == "wasm" =
       lookup profile [("O0", Sizes 1 1 1 1 1), ("Os", Sizes 14 8 2 4 2), ("O1", Sizes 37 28 9 9 9), ("O2", Sizes 125 58 16 32 10)]
   | otherwise = Nothing
@@ -42,7 +40,7 @@ main = do
   args <- getArgs
   sizes <- case args of
     [profile, backend] | Just sizes <- workSize backend profile -> pure sizes
-    _ -> die "usage: fgl-queries <O0|Os|O1|O2> <native|llvm|wasm>"
+    _ -> die "usage: fgl-queries <O0|Os|O1|O2> <native|wasm>"
   let graph = buildGraph graphNodes graphEdges
       network = buildGraph flowNodes flowEdges
   check "shortest paths" (shortestPathSum graph) (take (pathSources sizes) shortestPaths)

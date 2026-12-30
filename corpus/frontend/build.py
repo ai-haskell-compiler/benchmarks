@@ -172,8 +172,8 @@ def write_workloads(path, out):
         raise ValueError('expected resolve and tc workloads')
     lines = []
     for phase, backends in cells.items():
-        if set(backends) != {'native', 'llvm', 'wasm'}:
-            raise ValueError('expected all three backends')
+        if set(backends) != {'native', 'wasm'}:
+            raise ValueError('expected the native and wasm backends')
         for backend, profiles in backends.items():
             if set(profiles) != {'O0', 'Os', 'O1', 'O2'}:
                 raise ValueError('expected all four profiles')

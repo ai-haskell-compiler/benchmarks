@@ -224,7 +224,7 @@ def _validate_configuration(configuration: Dict[str, Any]) -> None:
     if configuration["optimization"] not in OPTIMIZATION_PROFILES:
         raise ConfigError(f"configuration {identifier} has an unknown optimization profile")
     if configuration["compile"][:1] == ["nix"]:
-        # Nix inside a timed compile evaluates a flake, and may build or
+        # Nix inside a compile evaluates a flake, and may build or
         # garbage-collect, on the clock; the runner builds and roots the
         # compiler beforehand and names it ``{aihc}``. See ``toolchain``.
         raise ConfigError(f"configuration {identifier} compiles through nix; name the prepared compiler with {{aihc}}")
@@ -269,8 +269,7 @@ def benchmark_experiment_id(config: Dict[str, Any], benchmark: Dict[str, Any]) -
         "corpus_sha256": config.get("_corpus_sha256", {}).get(benchmark["id"]),
         # A package from the flake is the program under measurement.
         "package_sha256": config.get("_package_sha256", {}).get(benchmark["id"]),
-        # The core libraries are built before the clock starts, so which ones
-        # they are decides what a compile time covers.
+        # The core package pins the core libraries that every program links.
         "core_sha256": config.get("_core_sha256"),
         "configurations": config["configurations"],
         "toolchain_sha256": config.get("_toolchain_sha256"),

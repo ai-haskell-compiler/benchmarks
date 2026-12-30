@@ -32,7 +32,7 @@ def _identity(entry: dict) -> tuple:
 
 class CorePackageTests(unittest.TestCase):
     """A benchmark finds a core library in the store only if its own plan asks
-    for exactly that unit; anything else rebuilds it inside the timed compile,
+    for exactly that unit; anything else builds another version,
     silently. These hold the pins of the core package and the benchmarks
     together."""
 
@@ -127,6 +127,10 @@ class GhcCoreStoreTests(unittest.TestCase):
 
             with patch("aihc_bench.runner.run_command", side_effect=build):
                 first = prepare_ghc_core_stores(config, "test", root, [GHC, AIHC, GHC], 60)
+                # What the benchmarks of one commit add is gone at the next: a
+                # compile that was killed can leave a store that does not work.
+                leftover = first["ghc-native-O1"] / "ghc-9.14.1" / "snappy-hs"
+                leftover.mkdir()
                 second = prepare_ghc_core_stores(config, "test", root, [GHC], 60)
             self.assertEqual(len(commands), 1, "the store outlives the commit, and AIHC has its own")
             command = commands[0]
@@ -134,8 +138,8 @@ class GhcCoreStoreTests(unittest.TestCase):
             self.assertEqual(command[command.index("--source") + 1], config["_core_dir"])
             self.assertEqual(command[command.index("--core-freeze") + 1], str(Path(config["_core_dir"]) / "cabal.project.freeze"))
             self.assertEqual(first, second)
-            self.assertTrue(first["ghc-native-O1"].is_file())
-            self.assertEqual(first["ghc-native-O1"].name, "store-prepared.tar")
+            self.assertFalse(leftover.exists())
+            self.assertTrue((first["ghc-native-O1"] / "ghc-9.14.1" / "package.db").is_dir())
 
     def test_a_store_that_fails_to_build_leaves_its_cells_as_they_were(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -150,14 +154,13 @@ class GhcCoreStoreTests(unittest.TestCase):
             self.assertEqual(prepare_ghc_core_stores({"platforms": {"test": {}}}, "test", Path("/"), [GHC], 60), {})
 
     def test_ghc_cells_compile_against_their_configurations_store(self):
-        archive = Path("/cache/ghc-native-O1-abc/store-prepared.tar")
-        cells = [_cell(GHC), _cell(AIHC), _cell(GHC, command=None), _cell({**GHC, "id": "ghc-llvm-O1"})]
-        attached = with_ghc_core_stores(cells, {"ghc-native-O1": archive}, "/core")
+        store = Path("/cache/ghc-native-O1-abc/store")
+        cells = [_cell(GHC), _cell(AIHC), _cell(GHC, command=None), _cell({**GHC, "id": "ghc-wasm-O1"})]
+        attached = with_ghc_core_stores(cells, {"ghc-native-O1": store}, "/core")
         self.assertEqual(
             attached[0].compile_command,
             ["compile", "--store-dir", "/cache/ghc-native-O1-abc/store", "--core-freeze", "/core/cabal.project.freeze"],
         )
-        self.assertEqual(attached[0].store_archive, archive)
         # AIHC has its own store; an unavailable cell compiles nothing; a
         # configuration whose store did not build keeps its private one.
         self.assertEqual(attached[1:], cells[1:])

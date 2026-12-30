@@ -31,12 +31,11 @@ import { api, el, replaceChildren, formatRatio, formatValue, formatDate, machine
 
 renderHeader();
 
-const BACKENDS = ["native", "llvm", "wasm"];
-const BACKEND_LABELS = { native: "Native", llvm: "LLVM", wasm: "Wasm" };
-/** The four headline numbers. Profiles AIHC does not measure yet render as a dash. */
+const BACKENDS = ["native", "wasm"];
+const BACKEND_LABELS = { native: "Native", wasm: "Wasm" };
+/** The headline numbers. Profiles AIHC does not measure yet render as a dash. */
 const HEADLINES = [
   { label: "Artifact size", flag: "-Os", metric: "artifact_size", profile: "Os" },
-  { label: "Compile time", flag: "-O0", metric: "compile_time", profile: "O0" },
   { label: "Runtime", flag: "-O1", metric: "wall_time", profile: "O1" },
   { label: "Runtime", flag: "-O2", metric: "wall_time", profile: "O2" },
 ];
@@ -46,7 +45,7 @@ const DETAIL_PROFILES = [
   { profile: "Os", title: "Size-optimized (Os; GHC builds with -O1)" },
   { profile: "O0", title: "Unoptimized (O0)" },
 ];
-const METRIC_TITLES = { wall_time: "run", compile_time: "compile", artifact_size: "size" };
+const METRIC_TITLES = { wall_time: "run", artifact_size: "size" };
 
 const defaults = { backend: "native" };
 const state = queryState(defaults);
@@ -103,7 +102,7 @@ function detailTable(machine, backend, profile) {
   const failures = failuresFor(machine, backend, profile);
   if (!rows.length && !failures.length) return el("p", { class: "muted" }, `No ${profile} measurements yet.`);
   const benchmarks = [...new Set([...rows, ...failures].map((row) => row.benchmark))].sort();
-  const allMetrics = ["wall_time", "compile_time", "artifact_size"];
+  const allMetrics = ["wall_time", "artifact_size"];
   const metrics = rows.length ? allMetrics.filter((metric) => rows.some((row) => row.metric === metric)) : allMetrics;
   const query = `machine=${encodeURIComponent(machine.machine_id)}&profile=${profile}`;
   const failureRow = (benchmark, failure) => el("tr", {},

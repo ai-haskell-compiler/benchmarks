@@ -48,8 +48,8 @@ BASE = {
 
 class ConfigTests(unittest.TestCase):
     def test_the_core_package_is_part_of_every_experiment(self):
-        """The core libraries are built outside the timed compile, so which
-        ones they are decides what a compile time covers."""
+        """The core libraries are pinned by the core package, so what is
+        in it decides what the programs are linked with."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config_path = write_config(root, BASE)
@@ -331,7 +331,7 @@ class ConfigTests(unittest.TestCase):
         profiles = {(item["compiler_family"], item["optimization"]) for item in config["configurations"]}
         self.assertEqual(profiles, {(family, profile) for family in ("aihc", "ghc") for profile in ("O0", "O1", "O2", "Os")})
         baselines = {(item["backend"], item["optimization"]) for item in config["configurations"] if item.get("baseline")}
-        self.assertEqual(baselines, {(backend, profile) for backend in ("native", "llvm", "wasm") for profile in ("O0", "O1", "O2", "Os")})
+        self.assertEqual(baselines, {(backend, profile) for backend in ("native", "wasm") for profile in ("O0", "O1", "O2", "Os")})
         for item in config["configurations"]:
             self.assertIn(item.get("runtime_stats"), {"ghc", "aihc"})
             # Every backend builds the benchmark's Cabal package through the

@@ -284,7 +284,7 @@ async function overview(env: Bindings, suite: Suite): Promise<Record<string, unk
   const commitStatement = env.DB.prepare("SELECT sha, ordinal, committed_at, subject FROM commits WHERE ordinal = ?");
   const ratioStatement = env.DB.prepare(
     "SELECT benchmark, configuration, compiler_family, backend, optimization, baseline, metric, estimate FROM measurements " +
-      `WHERE machine_id = ? AND commit_ordinal = ? AND experiment_id IN (${experimentList(suite)}) AND metric IN ('wall_time', 'compile_time', 'artifact_size') AND estimate IS NOT NULL`,
+      `WHERE machine_id = ? AND commit_ordinal = ? AND experiment_id IN (${experimentList(suite)}) AND metric IN ('wall_time', 'artifact_size') AND estimate IS NOT NULL`,
   );
   const results = measured.length
     ? await env.DB.batch(
@@ -346,7 +346,7 @@ interface RatioRow {
 
 /**
  * AIHC divided by the baseline GHC value, per benchmark, backend, profile and
- * metric, for the headline metrics: wall time, compile time and artifact size.
+ * metric, for the headline metrics: wall time and artifact size.
  */
 function ratioTable(rows: RatioRow[]): unknown[] {
   const baselines = new Map<string, number>();

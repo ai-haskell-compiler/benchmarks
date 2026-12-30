@@ -141,7 +141,7 @@ class CompareTests(unittest.TestCase):
                 seen.update(root=root_, store=store, timeout=timeout_seconds, compiler=compiler)
                 return {}
 
-            def fake_compile(cells, root_, timeout):
+            def fake_compile(cells, root_, timeout, **options):
                 return [(cell, {"status": "compiled", "artifact_bytes": 1}) for cell in cells]
 
             with (
@@ -158,7 +158,7 @@ class CompareTests(unittest.TestCase):
             self.assertIsInstance(seen["timeout"], float)
             self.assertEqual(seen["timeout"], 5.0)
 
-    def test_each_compile_of_a_side_starts_from_the_prepared_store(self):
+    def test_a_side_starts_from_the_prepared_store_and_shares_it(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "fib.hs").write_text("main = putStrLn \"ok\"\n")
@@ -188,7 +188,7 @@ class CompareTests(unittest.TestCase):
                 cells = build_side_cells(side, selected, "test-platform", root, lambda _: None)
             for _ in range(2):
                 compile_cells(cells[:1], root, 5, run=compiler)
-            self.assertEqual(contents, [["aihc-base"], ["aihc-base"]])
+            self.assertEqual(contents, [["aihc-base"], ["aihc-base", "dependency"]])
 
     def test_the_two_sides_start_their_compilers_from_equally_long_paths(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -253,7 +253,7 @@ class CompareTests(unittest.TestCase):
                 seen["sysroot"] = os.environ.get("AIHC_WASM_SYSROOT")
                 return {}
 
-            def fake_compile(cells, root_, timeout):
+            def fake_compile(cells, root_, timeout, **options):
                 seen["compile_sysroot"] = os.environ.get("AIHC_WASM_SYSROOT")
                 return [(cell, {"status": "compiled", "artifact_bytes": 1}) for cell in cells]
 
@@ -278,7 +278,7 @@ class CompareTests(unittest.TestCase):
             sides = (Side("old", "a" * 40, root / "wt-a", True), Side("new", "b" * 40, root / "wt-b", True))
             removed = []
 
-            def fake_compile(cells, root_, timeout):
+            def fake_compile(cells, root_, timeout, **options):
                 return [(cell, {"status": "compiled", "artifact_bytes": 1}) for cell in cells]
 
             with (

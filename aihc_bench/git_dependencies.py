@@ -1,4 +1,4 @@
-"""Pinned dependency sources, fetched and staged before compilation is timed."""
+"""Pinned dependency sources, fetched and staged before compilation."""
 from __future__ import annotations
 
 import hashlib
@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -58,6 +59,11 @@ def _git(arguments: list[str], cwd: Path, timeout: float) -> str:
     return result.stdout.strip()
 
 
+#: Compiles on several threads stage the same repository: the first fetches
+#: it and the others wait for that copy.
+_checkout_lock = threading.Lock()
+
+
 def _checkout(dependency: dict, cache: Path, timeout: float) -> Path:
     """Publish a complete checkout atomically; never build in this cache."""
     key = hashlib.sha256((dependency["url"] + "\n" + dependency["commit"]).encode()).hexdigest()
@@ -79,8 +85,11 @@ def _checkout(dependency: dict, cache: Path, timeout: float) -> Path:
         shutil.rmtree(checkout / ".git")
         try:
             checkout.rename(destination)
-        except FileExistsError:
-            pass  # Another runner finished the same immutable checkout.
+        except OSError:
+            # Another runner finished the same immutable checkout. The error
+            # of a rename onto a directory with files is ENOTEMPTY.
+            if not destination.is_dir():
+                raise
     return destination
 
 
@@ -95,7 +104,8 @@ def stage_git_dependencies(dependencies: list[dict], cache: Path, destination: P
     workspace = destination / "workspace"
     workspace.mkdir(parents=True)
     for index, dependency in enumerate(dependencies):
-        source = _checkout(dependency, cache, timeout)
+        with _checkout_lock:
+            source = _checkout(dependency, cache, timeout)
         checkout = destination / "repositories" / str(index)
         shutil.copytree(source, checkout, symlinks=True)
         for name, subdir in dependency["packages"].items():

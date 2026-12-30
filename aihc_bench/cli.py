@@ -13,21 +13,22 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import counters, progress
 from .compare import CompareError, format_report, resolve_side, run_compare, select_configuration, worktree_side
-from .score import LEVEL_WEIGHTS, MINIMUM_EFFECT, QUICK_BENCHMARKS, SCORE_BACKENDS, default_jobs, format_score, run_score, select_score_configuration
+from .score import LEVEL_WEIGHTS, MINIMUM_EFFECT, QUICK_BENCHMARKS, SCORE_BACKENDS, format_score, run_score, select_score_configuration
 from .config import OPTIMIZATION_PROFILES, ConfigError, detect_platform, experiment_ids, load_config, suite_key
 from .database import Database
 from .git_history import DEFAULT_REMOTE, GitError, clone, clone_directory, commits, fetch, is_remote
 from .machine import load_machine
 from .planner import build_plan, merge_terminal_attempts
-from .process import raise_open_files_limit, remove_stale_cabal_semaphores, run_command, utf8_locale
+from .process import raise_open_files_limit, run_command, utf8_locale
 from .cabal_index import index_state_reached, newest_freeze_index_state, package_list, refresh_package_list
-from .runner import hackage_index_cache, run_commit, warm_hackage_index
+from .runner import default_jobs, hackage_index_cache, run_commit, warm_hackage_index
 from .schedule import Schedule, Window
 from .toolchain import MachineFault, pin_runner_environment
 from .uploader import UploadError, check_login, refresh_overview, upload_pending
 from .watch import RunBusy, Watcher, run_lock
 
 
+_JOBS_HELP = "programs to compile at the same time, sharing the cores; default half of the cores, as far as the memory allows"
 _REPO_HELP = f"AIHC checkout or clone URL; defaults to {DEFAULT_REMOTE}"
 
 
@@ -98,6 +99,7 @@ def _dispatch(
             aihc_repository=repository,
             sides=(side_a, side_b),
             rounds=arguments.rounds,
+            jobs=arguments.jobs,
             log=lambda message: print(message, file=sys.stderr),
         )
         database.record_adhoc(report)
@@ -180,9 +182,6 @@ def _dispatch(
         # Before the history is touched: a second run on the machine would
         # measure the first one's load. See watch.run_lock.
         with run_lock(database.path.parent / "run.lock"):
-            removed = remove_stale_cabal_semaphores()
-            if removed:
-                print(f"removed {removed} stale cabal semaphores from /dev/shm")
             _run(arguments, root, config, platform_id, experiments, suite, database, machine)
         return
 
@@ -259,7 +258,8 @@ def _run(
             commit=next_commit,
             aihc_repository=repository,
             root=root,
-            )
+            jobs=arguments.jobs,
+        )
         for envelope in envelopes:
             print(f"recorded {envelope['compiler_status']} result {envelope['run_id']} for {envelope['benchmark']}")
         _report_commit_timing(config, envelopes)
@@ -562,6 +562,13 @@ def _resolve_commit(database: Database, prefix: str) -> str:
     return matches[0]
 
 
+def _positive(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return number
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="aihc-bench")
     parser.add_argument("--root", default=".", help=argparse.SUPPRESS)
@@ -583,6 +590,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--fetch", action="store_true")
     run.add_argument("--all", action="store_true", help="continue until all commits are terminal")
     run.add_argument("--limit", type=int, default=0, help="maximum commits for --all; zero means unlimited")
+    run.add_argument("--jobs", type=_positive, default=0, help=_JOBS_HELP)
     run.add_argument("--upload", action="store_true", help="upload results to the Worker after each commit")
 
     compare = subparsers.add_parser("compare", help="benchmark two AIHC builds against each other, locally")
@@ -594,6 +602,7 @@ def _parser() -> argparse.ArgumentParser:
     compare.add_argument("--config", dest="config_ids", action="append", default=[], metavar="ID", help="configuration id; repeatable, default every AIHC configuration")
     compare.add_argument("--profile", choices=list(OPTIMIZATION_PROFILES))
     compare.add_argument("--rounds", type=int, default=10, help="interleaved A/B rounds per cell")
+    compare.add_argument("--jobs", type=_positive, default=0, help=_JOBS_HELP)
     compare.add_argument("--markdown", action="store_true", help="print a Markdown table")
 
     score = subparsers.add_parser("score", help="say for each optimization level whether build B is better than build A")

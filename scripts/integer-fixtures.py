@@ -212,8 +212,12 @@ ARITHMOI_LISTS = {
 #: The case list of each backend and profile.
 ARITHMOI_CELLS = {
     backend: {profile: backend.capitalize() + profile for profile in ("O0", "Os", "O1", "O2")}
-    for backend in ("native", "llvm", "wasm")
+    for backend in ("native", "wasm")
 }
+
+#: Lists of a backend that the suite no longer measures. They are still drawn
+#: from the generator, and not written, so the lists after them stay the same.
+RETIRED_ARITHMOI_LISTS = {"LlvmO0", "LlvmOs", "LlvmO1", "LlvmO2"}
 
 
 def arithmoi_cases(rng, balanced, balanced_bits, others, searches, search_bits, ecm=True):
@@ -282,6 +286,8 @@ def arithmoi_fixture():
     lists = []
     for name, parameters in ARITHMOI_LISTS.items():
         cases = arithmoi_cases(rng, *parameters)
+        if name in RETIRED_ARITHMOI_LISTS:
+            continue
         lists.append(f"cases{name} :: [Case]\ncases{name} = [\n  " + ",\n  ".join(cases) + "\n  ]\n")
     table = lambda cells: "[" + ", ".join(f'("{profile}", cases{name})' for profile, name in cells.items()) + "]"
     return (

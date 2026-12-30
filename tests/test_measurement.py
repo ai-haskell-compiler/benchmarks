@@ -5,7 +5,7 @@ from pathlib import Path
 import hashlib
 import tempfile
 
-from aihc_bench.measurement import OutputFile, compile_metrics, measure
+from aihc_bench.measurement import OutputFile, artifact_metrics, measure
 from aihc_bench.process import ProcessMeasurement
 
 
@@ -158,12 +158,9 @@ class MeasurementTests(unittest.TestCase):
         result = measure(["unused"], Path("."), b"ok\n", 1, 3, invoke=wrong_output)
         self.assertEqual(result["status"], "validation_failed")
 
-    def test_compile_metrics_follow_the_compile_result(self):
-        metrics = compile_metrics({"status": "compiled", "wall_time_ns": 5, "artifact_bytes": 9})
-        self.assertEqual([(item["metric"], item["estimate"]) for item in metrics], [("compile_time", 5), ("artifact_size", 9)])
-        cached = compile_metrics({"status": "compiled", "artifact_bytes": 9, "cached": True})
-        self.assertEqual(cached[0]["status"], "unavailable")
-        self.assertEqual(cached[1]["estimate"], 9)
+    def test_artifact_metrics_follow_the_compile_result(self):
+        metrics = artifact_metrics({"status": "compiled", "artifact_bytes": 9})
+        self.assertEqual([(item["metric"], item["estimate"]) for item in metrics], [("artifact_size", 9)])
 
 
 if __name__ == "__main__":

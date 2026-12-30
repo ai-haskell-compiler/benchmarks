@@ -60,51 +60,51 @@ nix run . -- run --aihc-repo /path/to/aihc
 from the CPU model and a hashed hardware identifier and frozen in
 `.state/machine.json`; pass `--machine <id>` to override it.
 
-Run one commit with `run`, or continue until every commit has a terminal
-result with `run --all`. A sweep reloads the compiler's history before each
-commit it chooses -- fetching first when `--fetch` is given -- so a commit
-that lands while the sweep is running is planned straight away rather than
-after it finishes. A fetch that fails leaves the history as it was and says
-so, since a branch briefly out of reach is no reason to stop measuring. The planner measures an unmeasured `HEAD` first, then the first commit in the
-benchmark window. It then bisects the range with the largest relative change
-in wall time or allocated bytes between measured endpoints. Gap width and
-recency only break ties, so sharp changes are localized before quiet ranges
-are filled in. When endpoints have equal values or no comparable results, it
-bisects the widest gap to discover changes. Commits that leave the compiler-relevant paths
-untouched inherit their neighbour's result instead of being measured.
-`plan` reports measured and inherited coverage separately. Compile time is a
-published metric, so compilation is as timing-sensitive as execution: both are
-sequential and neither shares the machine with anything else the suite does.
-Building the compiler itself is not timed and may use the whole machine.
+Run one commit with `run`, or continue until every commit has a terminal result
+with `run --all`. A sweep reloads the compiler's history before each commit it
+chooses -- fetching first when `--fetch` is given -- so a commit that lands
+while the sweep is running is planned straight away rather than after it
+finishes. A fetch that fails leaves the history as it was and says so, since a
+branch briefly out of reach is no reason to stop measuring. The planner
+measures an unmeasured `HEAD` first, then the first commit in the benchmark
+window. It then bisects the range with the largest relative change in wall time
+or allocated bytes between measured endpoints. Gap width and recency only break
+ties, so sharp changes are localized before quiet ranges are filled in. When
+endpoints have equal values or no comparable results, it bisects the widest gap
+to discover changes. Commits that leave the compiler-relevant paths untouched
+inherit their neighbour's result instead of being measured. `plan` reports
+measured and inherited coverage separately. Run time is a published metric, so
+the programs run one at a time and share the machine with nothing else the
+suite does. What a compile costs is not published: the programs of a commit
+compile in parallel first, and the measurements start when all of them are
+done.
 
 Nothing the suite does competes with a measurement, but something else on the
-machine can, and both compile time and run time move when it does -- in a way
-that afterwards is indistinguishable from a change in the compiler. Since
-measurement is sequential, the load average while it runs should sit near one;
-`run` samples it before each cell and, when the median exceeds 2, warns and
-records `contended` on the commit. The median of the samples taken after the
-first two minutes, not of all of them: load average is a trailing one-minute
-mean and the compile phase before it uses every core, so the early samples
-measure the suite's own work rather than anyone else's. Judging them warned
-on 11 of the first 12 commits on a worker that was running nothing else. A
-measurement shorter than those two minutes gets no verdict at all, and
-something that really shares the machine is still there once the decay has
-gone. That does not make the numbers good, it makes them answerable.
+machine can, and run time moves when it does -- in a way that afterwards is
+indistinguishable from a change in the compiler. Since measurement is
+sequential, the load average while it runs should sit near one; `run` samples
+it before each cell and, when the median exceeds 2, warns and records
+`contended` on the commit. The median of the samples taken after the first two
+minutes, not of all of them: load average is a trailing one-minute mean and the
+compile phase before it uses every core, so the early samples measure the
+suite's own work rather than anyone else's. Judging them warned on 11 of the
+first 12 commits on a worker that was running nothing else. A measurement
+shorter than those two minutes gets no verdict at all, and something that
+really shares the machine is still there once the decay has gone. That does not
+make the numbers good, it makes them answerable.
 
 Every configuration is measured in four profiles: `O0`, `O1`, `O2` and `Os`.
 AIHC passes the matching `-O` flag to `aihc build`, where `-O2` and `-Os` also
 compile the whole program at once. GHC has no size level, so its `Os` profile
 builds with `-O1`. Every program except MicroHs takes the profile name and
-then the backend (`native`, `llvm` or `wasm`) as its last two arguments, after
+then the backend (`native` or `wasm`) as its last two arguments, after
 the corpus directory of a corpus benchmark, and does a different amount of
 work in each cell, sized so an AIHC run lasts about half a second. An AIHC
 `-O2` build is tens of times faster than an `-O0` one and a Wasm build under
 Wasmtime several times slower than a native one, so a single size gave some
 cells milliseconds, where startup and timer noise are the measurement, and
-others tens of seconds. Native, LLVM and Wasm builds each have their own
-sizes: an AIHC LLVM `-O0` build runs two to four times slower than a native
-one, so sharing the native sizes left LLVM `-O0` cells at one to three
-seconds. Both compilers run the same size in a configuration, so the
+others tens of seconds. Native and Wasm builds each have their own
+sizes. Both compilers run the same size in a configuration, so the
 ratio between them still compares the same work, but two profiles or two
 backends of one benchmark do not, and their times are not comparable with
 each other. The sizes are recalibrated as the compiler gets faster, which
@@ -114,11 +114,11 @@ benchmark but MicroHs, whose input is fixed) is recorded in
 cells cannot reach the target because their smallest input is already
 slower: the resolver and type-checker benchmarks, whose smallest input is
 the 14 wired primitive modules of the real core library, and the `-O0`
-fgl queries under LLVM and Wasm, whose floor is one query per family. Both
+fgl queries under Wasm, whose floor is one query per family. Both
 compilers apply the level to the whole build: on the GHC side that takes a
 `package *` stanza in the generated project file, since cabal's command-line
 `-O` and `--ghc-options` reach local packages only and would leave the
-Hackage dependencies at `-O1` through the native backend.
+Hackage dependencies at `-O1`.
 
 GHC ships `text`, `bytestring`, `containers` and the rest of its boot
 libraries already compiled, at the level its own release was built with, so an
@@ -138,36 +138,42 @@ bounds on other boot libraries still hold: relaxing every bound let the
 solver keep `unix`'s `os-string` flag off, the branch that wants
 `filepath <1.5`, while choosing `filepath-1.5`, and `unix` failed to compile.
 
-Both compilers are timed installing a benchmark's dependencies, except the
-core libraries. Those are `core/`'s dependencies: `text`, `binary`,
-`containers`, `vector` and the other libraries nearly every benchmark shares.
-They are built once, before the clock starts, into each compiler's store,
-beside each compiler's own core: the packages GHC wires in and AIHC's
-`aihc-base`, `aihc-internal`, `aihc-prim`, `aihc-rts` and
-`aihc-template-haskell`. So `fgl-queries` is timed compiling `fgl` and itself,
-not `containers`. A benchmark's `aihc.lock` and freeze file must pin the core
-libraries exactly as `core/` does, or it rebuilds them inside the timed compile;
-`tests/test_core_libraries.py` checks this. See "Core libraries" in
-`docs/architecture.md`. Every artifact is stripped before its size is recorded: `llvm-strip` for native binaries and
-`wasm-tools strip --all` for Wasm, which also handles the component AIHC
-emits. Stripping happens after the timed compile. GHC is measured with its
-native and LLVM backends, and with the `ghc-wasm-meta` cross-compiler for
-Wasm. GHC targets `wasm32-wasi` while AIHC targets `wasm32-wasip3`; both run
-under Wasmtime, so the Wasm ratio includes the difference between the two host
-interfaces' startup costs. Wasmtime's own code generation is not part of it:
-after the timed compile and the strip, every Wasm artifact is precompiled
-with `wasmtime compile` and the runtime measurements execute the machine code
-with `--allow-precompiled`. Before that, a Wasm invocation was mostly
-Cranelift compiling the module. The precompile step is timed by nobody, and
-`artifact_size` remains the stripped Wasm. Every GHC configuration, Wasm included, builds the
-benchmark's Cabal package with `cabal build` against the flake's toolchain
-(`ghc-<version>` plus its `ghc-pkg`/`hsc2hs` siblings) and a private store per
-configuration, so Hackage dependencies are resolved and compiled inside the
-timed step for every configuration rather than only the first; a benchmark's
-`cabal.project.freeze` pins those dependencies while boot libraries come from
-whichever GHC is under test. The freeze file's flag assignments reach every
-package that is built, a rebuilt boot library included; `cabal freeze` writes
-none for a boot library, so a benchmark that needs one adds the line by hand.
+The programs of a commit share their dependencies. Each AIHC commit has one
+store and each GHC configuration has one, every compile of that commit or
+configuration installs into it, and a package that is already there is not
+built again. The core libraries are `core/`'s dependencies: `text`, `binary`,
+`containers`, `vector` and the other libraries nearly every benchmark uses.
+The runner builds them into each store first, beside each compiler's own core
+(the packages GHC wires in and AIHC's `aihc-base`, `aihc-internal`,
+`aihc-prim`, `aihc-rts` and `aihc-template-haskell`), because compiles that
+start together would otherwise each build their own copy. A benchmark's
+`aihc.lock` and freeze file must pin the core libraries exactly as `core/`
+does, or it builds other versions of them; `tests/test_core_libraries.py`
+checks this. See "Core libraries" in `docs/architecture.md`.
+
+`run --jobs N` and `compare --jobs N` set how many programs compile at the
+same time. The default is half of the cores, with 6 GiB of memory for each.
+The cores are divided between them: with 12 cores and 6 jobs, each compiler
+gets two threads.
+
+Every artifact is stripped before its size is recorded: `llvm-strip` for native
+binaries and `wasm-tools strip --all` for Wasm, which also handles the
+component AIHC emits. GHC is measured with its native backend, and with the
+`ghc-wasm-meta` cross-compiler for Wasm. GHC targets `wasm32-wasi` while AIHC
+targets `wasm32-wasip3`; both run under Wasmtime, so the Wasm ratio includes
+the difference between the two host interfaces' startup costs. Wasmtime's own
+code generation is not part of it: after the strip, every Wasm artifact is
+precompiled with `wasmtime compile` and the runtime measurements execute the
+machine code with `--allow-precompiled`. Before that, a Wasm invocation was
+mostly Cranelift compiling the module. `artifact_size` remains the stripped
+Wasm. Every GHC configuration, Wasm included, builds the benchmark's Cabal
+package with `cabal build` against the flake's toolchain (`ghc-<version>` plus
+its `ghc-pkg`/`hsc2hs` siblings) and the store of its configuration; a
+benchmark's `cabal.project.freeze` pins those dependencies while boot libraries
+come from whichever GHC is under test. The freeze file's flag assignments reach
+every package that is built, a rebuilt boot library included; `cabal freeze`
+writes none for a boot library, so a benchmark that needs one adds the line by
+hand.
 
 AIHC builds the same package directory with `aihc build`, which reads the
 `.cabal` file and resolves its dependencies itself rather than the freeze
@@ -206,19 +212,18 @@ available. Only listed packages override Hackage, so this example continues
 to resolve `aihc-parser` from Hackage.
 
 The runner fetches the pinned commit into `.cache/git-dependencies` and stages
-fresh source copies for every compiler configuration before starting the
-compile timer. GHC receives the selected directories as local Cabal packages;
-AIHC receives a `--workspace` containing them. Dependency compilation stays
-inside the timed step, with the configuration's optimization settings. The
-whole repository layout is retained for relative source and include paths,
-but unlisted packages are not added to the workspace. Git submodules are not
-fetched. A cached commit can be reused without network access.
+fresh source copies for every compiler configuration before the compile. GHC
+receives the selected directories as local Cabal packages; AIHC receives a
+`--workspace` containing them. The dependencies are compiled with the
+configuration's optimization settings. The whole repository layout is retained
+for relative source and include paths, but unlisted packages are not added to
+the workspace. Git submodules are not fetched. A cached commit can be reused
+without network access.
 
 URLs, commits and package selections are part of the benchmark's experiment
 identity. Changing a pin starts a new result series for that benchmark. The
 dependency pin is independent of the AIHC compiler commit being measured.
-Fetch or source-validation failures are reported as compile failures without
-compile-time measurements.
+Fetch or source-validation failures are reported as compile failures.
 
 The [`aihc-resolve-bench` and `aihc-tc-bench` workloads](docs/frontend-benchmarks.md)
 use this support to benchmark name resolution and type inference at a fixed
@@ -420,11 +425,10 @@ modules without a parse error, imports and declarations across every tree --
 against the one recorded for its count and prints `ok`, so a miscompiled
 parser fails the run rather than producing a number.
 
-Before the timed compile the runner installs AIHC's core libraries and the
-suite's core libraries (`core/`) into a per-commit store, once per target and
-optimization level. GHC gets the same libraries in a prepared store, so both
-toolchains are timed doing the same work: the benchmark and its dependencies
-outside the core set.
+Before the benchmarks compile, the runner installs AIHC's core libraries and
+the suite's core libraries (`core/`) into a per-commit store, once per target
+and optimization level. GHC gets the same libraries in a prepared store. Both
+compilers build a benchmark's other dependencies at the profile's level.
 
 Every commit in a run resolves against one Hackage index. AIHC refetches
 its index once the derived table is a day old, and a sweep runs for days, so
@@ -537,14 +541,14 @@ The program prints `ok` only when the four final digests match the ones
 [`scripts/sha-digest-fixtures.py`](scripts/sha-digest-fixtures.py) computes
 with Python's `hashlib` and `hmac`, so a miscompiled library fails the run.
 On 2026-12-17 the round counts were calibrated to about half a second of
-CPU on an Apple M4 Pro, from 31 rounds (Wasm `-O0`) to 14,511 (LLVM `-O2`):
+CPU on an Apple M4 Pro, from 31 rounds (Wasm `-O0`) to 13,228 (Wasm `-O2`):
 
-| Profile | Native rounds | LLVM rounds | Wasm rounds |
-| --- | ---: | ---: | ---: |
-| O0 | 109 | 35 | 31 |
-| O1 | 1,917 | 2,104 | 626 |
-| O2 | 10,500 | 14,511 | 13,228 |
-| Os | 1,018 | 958 | 169 |
+| Profile | Native rounds | Wasm rounds |
+| --- | ---: | ---: |
+| O0 | 109 | 31 |
+| O1 | 1,917 | 626 |
+| O2 | 10,500 | 13,228 |
+| Os | 1,018 | 169 |
 
 AIHC `2765d7eb4` could not compile the packages unpatched: it rejected
 `Exts.wordToWord32# $ case ...`, where GHC types `f $ x` like `f x` and so
@@ -607,12 +611,12 @@ with AIHC `1247d35bf`, GHC 9.12.4 for reference checksums, and Wasmtime
 (see [docs/calibration-2026-11-25.json](docs/calibration-2026-11-25.json)),
 by which time `-O1` and `-O2` had become up to 28 times faster:
 
-| Profile | Native lines | LLVM lines | Wasm lines |
-| --- | ---: | ---: | ---: |
-| O0 | 1,504 | 375 | 292 |
-| O1 | 25,902 | 14,740 | 5,923 |
-| O2 | 34,734 | 21,891 | 9,276 |
-| Os | 4,899 | 4,661 | 1,016 |
+| Profile | Native lines | Wasm lines |
+| --- | ---: | ---: |
+| O0 | 1,504 | 292 |
+| O1 | 25,902 | 5,923 |
+| O2 | 34,734 | 9,276 |
+| Os | 4,899 | 1,016 |
 
 [The first calibration record](docs/regex-log-extract-calibration.json) includes
 all samples, checksums and toolchain details. GHC and an independent Python
@@ -629,15 +633,13 @@ The calibration compiler includes the blackhole fix and does not include
 the symbol-specific workaround from AIHC #2781.
 
 A separate O2 comparison on 2026-10-21 used the same 6,391 lines for all
-three builds. GHC 9.12.4 native took 0.085s, AIHC native took 0.515s
-(6.07 times GHC's runtime), and AIHC LLVM took 0.575s (6.77 times).
-GHC's dependencies were rebuilt at O2 with the repository's build helper.
-These are process times, including startup, and use the minimum of five
-runs after one warm-up. The machine had other active processes, so treat
-the results as approximate. This compares AIHC LLVM with GHC native;
-GHC LLVM and Wasm comparisons were not run.
-[The comparison record](docs/regex-log-extract-comparison.json) contains
-all samples and the measurement method.
+builds. GHC 9.12.4 native took 0.085s and AIHC native took 0.515s (6.07 times
+GHC's runtime). GHC's dependencies were rebuilt at O2 with the repository's
+build helper. These are process times, including startup, and use the minimum
+of five runs after one warm-up. The machine had other active processes, so
+treat the results as approximate. No Wasm comparison was run. [The comparison
+record](docs/regex-log-extract-comparison.json) contains all samples and the
+measurement method.
 
 To resize a configuration, run `--print <positive line count>` with its
 AIHC build, obtain the reference checksum with GHC, and update `work` and
@@ -701,12 +703,12 @@ Sizes were calibrated on 2026-11-24 on an Apple M4 Pro with AIHC
 after one warm-up, with RTS statistics enabled. They target about half a
 second:
 
-| Benchmark | Size | Native O0 / O1 / O2 / Os | LLVM O0 / O1 / O2 / Os | Wasm O0 / O1 / O2 / Os |
-| --- | --- | ---: | ---: | ---: |
-| `pubgrub-solve` | instances | 84 / 1,820 / 2,385 / 257 | 21 / 1,802 / 2,413 / 238 | 16 / 590 / 873 / 48 |
-| `happy-codegen` | grammar families | 20 / 70 / 86 / 35 | 10 / 69 / 75 / 35 | 8 / 35 / 42 / 16 |
-| `juicypixels-jpeg` | picture side | 153 / 823 / 1,052 / 279 | 79 / 795 / 991 / 250 | 51 / 399 / 543 / 116 |
-| `rasterific-scene` | shapes | 44 / 127 / 457 / 37 | 14 / 122 / 437 / 27 | 10 / 32 / 147 / 33 |
+| Benchmark | Size | Native O0 / O1 / O2 / Os | Wasm O0 / O1 / O2 / Os |
+| --- | --- | ---: | ---: |
+| `pubgrub-solve` | instances | 84 / 1,820 / 2,385 / 257 | 16 / 590 / 873 / 48 |
+| `happy-codegen` | grammar families | 20 / 70 / 86 / 35 | 8 / 35 / 42 / 16 |
+| `juicypixels-jpeg` | picture side | 153 / 823 / 1,052 / 279 | 51 / 399 / 543 / 116 |
+| `rasterific-scene` | shapes | 44 / 127 / 457 / 37 | 10 / 32 / 147 / 33 |
 
 Rasterific draws on a 512-pixel canvas except at `-O0` and Wasm `-Os`,
 which use 128 pixels: clearing and hashing the larger canvas alone took 0.47
@@ -757,9 +759,9 @@ nix run . -- score HEAD~1 HEAD --level O0 --level O1 --level O2 --level Os --mar
 than build A for what that level is for? AIHC's
 [`docs/optimization-levels.md`](https://github.com/ai-haskell-compiler/aihc/blob/main/docs/optimization-levels.md)
 defines the levels with it. For one benchmark, the score of a level is
-`compile^c * run^r * size^s`: the cost of the timed compile, the cost of one
-run, and the size of the stripped artifact, each with the exponent the level
-gives it (`LEVEL_WEIGHTS` in `aihc_bench/score.py`):
+`compile^c * run^r * size^s`: the cost of the compile, the cost of one run, and
+the size of the stripped artifact, each with the exponent the level gives it
+(`LEVEL_WEIGHTS` in `aihc_bench/score.py`):
 
 | Level | Compile | Run | Size | Meaning |
 | ----- | ------: | --: | ---: | ------- |
@@ -777,7 +779,7 @@ It measures the way `compare` does, with these differences. The compiles
 are measured as well as the runs: every cell of a level that weighs the
 compile is compiled `--compile-rounds` times by each side, the sides taking
 turns and swapping who goes first each round, and each compile starts from
-the prepared store like a published one, so each one builds the dependencies.
+its own copy of the prepared store, so each one builds the dependencies.
 Costs are instruction counts when the machine has counters for every sample
 and CPU time otherwise; CPU time is much noisier, and the report says which
 one it used. The estimate of an instruction count is the median of its
@@ -788,9 +790,8 @@ not a part of the score.
 
 These measures keep the spread of the instruction counts small:
 
-- The compiler runs with `+RTS -N1`. With `-N`, the threads of the compiler
-  share their work in a different order each time. A published compile keeps
-  `-N`, because it is a wall time.
+- The compiler runs with `+RTS -N1`. With more, the threads of the compiler
+  share their work in a different order each time.
 - A compile that counts runs with `--offline`. If a package is not in the
   cache of `aihc`, one more compile with the network fills the cache and does
   not count.
@@ -891,12 +892,9 @@ apart anyway. A counter that was multiplexed with others only ran part of
 the time and is recorded unavailable rather than extrapolated, and `doctor`
 reports whether this machine can count at all. A GHC baseline measured
 before a metric existed is not reused, since it would leave that metric's
-ratio empty for the whole reuse window. Compile time and artifact size are recorded per compilation. Every
-configuration is compiled from scratch -- the build directory and any previous
-artifact are removed first -- so compile time always describes a full compile
-rather than an incremental no-op. Both compilers run with `+RTS -N -RTS` and so
-use every core, which makes compile time a multithreaded measurement of one
-compiler with the machine to itself.
+ratio empty for the whole reuse window. Artifact size is recorded per compile. Every
+program is compiled from scratch -- the build directory and any previous
+artifact are removed first, and only its installed dependencies are shared.
 
 A GHC configuration is not measured again for every AIHC commit. Its inputs
 are the benchmark, the toolchain and the machine, and none of them is the

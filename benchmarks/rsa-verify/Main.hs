@@ -12,7 +12,6 @@ import System.Exit (die)
 workSize :: String -> String -> Maybe Int
 workSize backend profile
   | backend == "native" = lookup profile [("O0", 716), ("Os", 989), ("O1", 1277), ("O2", 1353)]
-  | backend == "llvm" = lookup profile [("O0", 264), ("Os", 949), ("O1", 1241), ("O2", 1344)]
   | backend == "wasm" = lookup profile [("O0", 112), ("Os", 152), ("O1", 173), ("O2", 183)]
   | otherwise = Nothing
 
@@ -21,7 +20,7 @@ main = do
   args <- getArgs
   count <- case args of
     [profile, backend] | Just size <- workSize backend profile -> pure size
-    _ -> die "usage: rsa-verify <O0|Os|O1|O2> <native|llvm|wasm>"
+    _ -> die "usage: rsa-verify <O0|Os|O1|O2> <native|wasm>"
   input <- newIORef vectors
   let loop 0 = putStrLn "ok"
       loop remaining = do

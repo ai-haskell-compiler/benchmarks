@@ -31,10 +31,6 @@ Sizes as of 2026-11-25 (AIHC `3b5102082`, Apple M4 Pro):
 | native Os | yes | 365 | 8 | 4 | 192 |
 | native O1 | yes | 556 | 8 | 4 | 192 |
 | native O2 | yes | 766 | 8 | 4 | 192 |
-| LLVM O0 | no | 0 | 36 | 18 | 128 |
-| LLVM Os | yes | 308 | 8 | 4 | 192 |
-| LLVM O1 | yes | 507 | 8 | 4 | 192 |
-| LLVM O2 | yes | 718 | 8 | 4 | 192 |
 | Wasm O0 | no | 0 | 28 | 14 | 128 |
 | Wasm Os | no | 0 | 113 | 56 | 128 |
 | Wasm O1 | yes | 196 | 8 | 4 | 192 |
@@ -48,6 +44,7 @@ Any difference produces `fail` and a nonzero exit status.
 
 `scripts/integer-fixtures.py` creates the fixture module from a fixed seed, next to the RSA and convex hull fixtures.
 `ARITHMOI_LISTS` and `ARITHMOI_CELLS` in that script hold the table above.
+`RETIRED_ARITHMOI_LISTS` names lists that are only drawn from the generator, so that the lists after them do not change.
 Every factorisation is known by construction: the script chooses primes with a Miller-Rabin test over the first 64 prime bases, multiplies them and records the exponents.
 No factoring algorithm takes part in the reference.
 The reference prime of each search is the first Miller-Rabin probable prime after the starting point.
@@ -59,8 +56,8 @@ To recreate or check the fixtures, execute `python3 scripts/integer-fixtures.py`
 The elliptic curve method takes its stage-one primes from arithmoi's prime sieve, a lazy list of 128 KiB sieve blocks.
 The first block is sieved once per process, on the first composite that survives trial division; only balanced semiprimes and products of three 19-bit primes get that far.
 On 2026-10-12 that block cost about 1.3 seconds at `O0` and `O1` with native AIHC on an Apple M4 Pro, so every list below `O2` was the smallest one that still reached the elliptic curve method, and the sieve was most of its run time.
-By 2026-11-25 (AIHC `3b5102082`) it cost about 0.03 seconds at `O1` and `O2` and 0.2 seconds at native and LLVM `Os`, but still about 0.9 seconds at native `O0`, 3.3 at LLVM `O0`, 4.5 at Wasm `O0` and 1.1 at Wasm `Os` (CPU time).
-Those four cells therefore use lists without elliptic curve cases, which measure trial division, Baillie-PSW and `nextPrime`; the others are sized with balanced semiprimes.
+By 2026-11-25 (AIHC `3b5102082`) it cost about 0.03 seconds at `O1` and `O2` and 0.2 seconds at native `Os`, but still about 0.9 seconds at native `O0`, 4.5 at Wasm `O0` and 1.1 at Wasm `Os` (CPU time).
+Those three cells therefore use lists without elliptic curve cases, which measure trial division, Baillie-PSW and `nextPrime`; the others are sized with balanced semiprimes.
 GHC sieves the block in under 0.2 seconds at `O0`.
 
 ## Runtime target (2026-10-12)

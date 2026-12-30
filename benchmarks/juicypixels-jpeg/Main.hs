@@ -50,28 +50,22 @@ checksum n = do
 work :: String -> String -> Maybe (Int, Word64)
 work backend profile
   | backend == "native" = lookup profile native >>= withChecksum
-  | backend == "llvm" = lookup profile llvm >>= withChecksum
   | backend == "wasm" = lookup profile wasm >>= withChecksum
   | otherwise = Nothing
   where
     native = [("O0", 153), ("O1", 823), ("O2", 1052), ("Os", 279)]
-    llvm = [("O0", 79), ("O1", 795), ("O2", 991), ("Os", 250)]
     wasm = [("O0", 51), ("O1", 399), ("O2", 543), ("Os", 116)]
     withChecksum n = (,) n <$> lookup n checksums
 
 checksums :: [(Int, Word64)]
 checksums =
   [ (51, 17327841684380781116),
-    (79, 6432628390414677616),
     (116, 9963726336211401238),
     (153, 7741349171955059706),
-    (250, 9686957625668733955),
     (279, 5801325933174611352),
     (399, 15691629327700031035),
     (543, 7946276770325464214),
-    (795, 11307517862223659461),
     (823, 9180217659370280404),
-    (991, 5662575810681577606),
     (1052, 16098142942866226738)
   ]
 
@@ -82,4 +76,4 @@ main = do
     ["--print", value] | Just n <- readMaybe value, n > 0 -> either die print (checksum n)
     [profile, backend] | Just (n, expected) <- work backend profile ->
       if checksum n == Right expected then putStrLn "ok" else die "checksum mismatch"
-    _ -> die "usage: juicypixels-jpeg <O0|O1|O2|Os> <native|llvm|wasm> | --print <positive side length>"
+    _ -> die "usage: juicypixels-jpeg <O0|O1|O2|Os> <native|wasm> | --print <positive side length>"

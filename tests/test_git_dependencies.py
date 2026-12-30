@@ -109,7 +109,7 @@ class GitDependencyTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             load_config(path)
 
-    def test_both_compilers_get_the_selected_packages_before_the_timer(self):
+    def test_both_compilers_get_the_selected_packages_before_the_compile(self):
         config = load_config(write_config(self.root, BASE))
         config["benchmarks"][0]["git_dependencies"] = self.dependencies
         config["platforms"] = {"test": {"aihc_native_target": "test-native"}}
@@ -125,22 +125,17 @@ class GitDependencyTests(unittest.TestCase):
             stage_git_dependencies(*args)
             events.append("staged")
 
-        def clock():
-            self.assertIn("staged", events)
-            return 123
-
         def compile(command, *args):
+            self.assertEqual(events, ["staged"])
             self.assertTrue((ghc.artifact.parent / "dependencies/workspace/aihc-tc/Lib.hs").is_file())
             return subprocess.CompletedProcess(command, 1, "", "expected fixture compile failure")
 
         with patch("aihc_bench.runner.stage_git_dependencies", side_effect=stage), \
-                patch("aihc_bench.runner.time.perf_counter_ns", side_effect=clock), \
                 patch("aihc_bench.runner.run_command", side_effect=compile):
             (_, result), = compile_cells([ghc], self.root, 10)
         self.assertEqual(result["status"], "compile_failed")
-        self.assertIn("wall_time_ns", result)
 
-    def test_source_preparation_failure_is_reported_without_a_compile_measurement(self):
+    def test_source_preparation_failure_is_a_compile_failure(self):
         config = load_config(write_config(self.root, BASE))
         config["benchmarks"][0]["git_dependencies"] = self.dependencies
         cells = build_cells(config, "aarch64-darwin", {"sha": "compiler"}, self.root, self.root, {"sample": "experiment"})
@@ -149,4 +144,3 @@ class GitDependencyTests(unittest.TestCase):
             (_, result), = compile_cells(cells, self.root, 10)
         self.assertEqual(result["status"], "compile_failed")
         self.assertIn("Git dependency aihc-tc", result["stderr"])
-        self.assertNotIn("wall_time_ns", result)

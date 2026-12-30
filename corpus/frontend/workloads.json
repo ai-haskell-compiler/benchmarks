@@ -22,28 +22,6 @@
         "expected": "packages=2 modules=130 units=89 cyclic=2 resolutions=67902 digest=17671156586431178113"
       }
     },
-    "llvm": {
-      "O0": {
-        "modules": 14,
-        "iterations": 1,
-        "expected": "packages=1 modules=14 units=1 cyclic=1 resolutions=19584 digest=9022283500904705733"
-      },
-      "Os": {
-        "modules": 14,
-        "iterations": 1,
-        "expected": "packages=1 modules=14 units=1 cyclic=1 resolutions=19584 digest=9022283500904705733"
-      },
-      "O1": {
-        "modules": 14,
-        "iterations": 1,
-        "expected": "packages=1 modules=14 units=1 cyclic=1 resolutions=19584 digest=9022283500904705733"
-      },
-      "O2": {
-        "modules": 105,
-        "iterations": 1,
-        "expected": "packages=2 modules=105 units=64 cyclic=2 resolutions=57775 digest=11886764870818856939"
-      }
-    },
     "wasm": {
       "O0": {
         "modules": 14,
@@ -69,28 +47,6 @@
   },
   "tc": {
     "native": {
-      "O0": {
-        "modules": 14,
-        "iterations": 1,
-        "expected": "packages=1 modules=14 units=1 cyclic=1 bindings=3048 digest=3733910135878250396"
-      },
-      "Os": {
-        "modules": 14,
-        "iterations": 1,
-        "expected": "packages=1 modules=14 units=1 cyclic=1 bindings=3048 digest=3733910135878250396"
-      },
-      "O1": {
-        "modules": 14,
-        "iterations": 1,
-        "expected": "packages=1 modules=14 units=1 cyclic=1 bindings=3048 digest=3733910135878250396"
-      },
-      "O2": {
-        "modules": 14,
-        "iterations": 1,
-        "expected": "packages=1 modules=14 units=1 cyclic=1 bindings=3048 digest=3733910135878250396"
-      }
-    },
-    "llvm": {
       "O0": {
         "modules": 14,
         "iterations": 1,

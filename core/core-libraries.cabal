@@ -1,7 +1,7 @@
 cabal-version: 2.4
 name: core-libraries
 version: 0.1.0.0
-synopsis: The libraries every benchmark gets prebuilt, outside the timed compile
+synopsis: The libraries every benchmark gets prebuilt
 description:
   Building this package installs the core libraries into a compiler's store
   before any benchmark is compiled; see "Core libraries" in docs/architecture.md.

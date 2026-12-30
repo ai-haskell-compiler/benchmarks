@@ -68,7 +68,6 @@ hex = concatMap byte . Strict.unpack
 work :: String -> String -> Maybe (Int, [String])
 work backend profile
   | backend == "native" = lookup profile [("O0", 109), ("Os", 1018), ("O1", 1917), ("O2", 10500)] >>= withDigests
-  | backend == "llvm" = lookup profile [("O0", 35), ("Os", 958), ("O1", 2104), ("O2", 14511)] >>= withDigests
   | backend == "wasm" = lookup profile [("O0", 31), ("Os", 169), ("O1", 626), ("O2", 13228)] >>= withDigests
   | otherwise = Nothing
   where
@@ -85,14 +84,6 @@ expectedDigests =
         "769d7854cd5d093d18894d97147b10c9ca5ec0eae9e8c64f9637cda7a827bb3c6e8bfcc293b7b987fb5ae9b365aee48305e69d7dfefb2ba2396d38c0d3b1a6b1",
         "5208e8ec178bf17d4ba497e9c8cbf7453c9509872435dd7544060c5325e1a036",
         "419c5b10073d5b2d1f8cae93e64f3bf94cae28f0d44568e81936a336b551cf53d7b87059c4d970035cdad0f55787cc7ba94d56da502c9bc55cab95569e672597"
-      ]
-    ),
-    ( 35,
-      [
-        "7922054cae488971d5ff483469d0f15c45593b5b3c6d7208826ed7b38e718536",
-        "09ab23c2bb5c77cb2e467a5cd2c57323edd3e820c520ed43affd6b38fc330f9db98e791ecaad0b960ee4564b87eca03170f13c9b11c5c5ec7d58a5e0ae4a5db6",
-        "82c5770832d5725eda95c1b7290f695ce40f4dad7db911c135d23305abe9c0bf",
-        "ee59ee219afc23b008caae30bafcae74b81c728a8af8f059c0f493f47ef89aa73e382518a245766474b73222448b663733882185e0c417406dcc68f0e9649005"
       ]
     ),
     ( 109,
@@ -119,14 +110,6 @@ expectedDigests =
         "d2f53f3fa1c2d44d32102b362eaffa028a8e891af592025fe062d54ccb4943d0a581e70a997bb0984daaade686b6a2e1b1ca82eddc855eb55d2b04718ad87f04"
       ]
     ),
-    ( 958,
-      [
-        "9c841d320730c3c6d24f192b114c32f0010711f2c0ec6463a20c045154b12eb9",
-        "9de2423fb6cd9e7b94af1d00af6bd97af5834b6dcea6b3fa9bcc2114cf93eff3952c32878d494962f34f86a688bc0bc20bcac8776a1ec6055ad21c731eeddc34",
-        "429e34a1c251c7bbb3950d0b67d257b70344a9558c7626c88f3011c343d03add",
-        "910b032b6380e340dd584f1b17212aec1c37ca54c66ef5a63a5da6fa8d82b69049028ed736beb0ec8116a24a492af574c0d046d9c8a58684756a32e51a29dc4e"
-      ]
-    ),
     ( 1018,
       [
         "a46c7471ba6469577a309b8da5dd60e34a02fd21f631cac695b581d3e6a9fb4a",
@@ -141,14 +124,6 @@ expectedDigests =
         "407bd969b0c823a3b9a7f9bd084eade992df1d286d2266c571b2114a2a4286b67502dbf20ebfef403876d8eea1aa6f0514bcab94d0bc84fc31bd534bfa4bc9cd",
         "105eed7b6c4ed654b03428ba35eab4b0a173a2266b3dbfb5ba397a0a4f3f92b2",
         "117132b4e105271afca987e49a74581364814001f1f1191351bdefbe5d7e791d0c33c6501e274f39850a8e6d09283067e684b3e0ad48d6dfd2cf32cc3b7edbf2"
-      ]
-    ),
-    ( 2104,
-      [
-        "3c42bc647f31c28b1b078725537dc68abd6152cbd16c07a00b25af897aeebbf7",
-        "baf3d3e080a4f7bd4a7e3e1c1802f6a188584df1e83b8ceb45001440732b4abbe6b5dcfa17c72a3b829c1c453cab2029ee8b4e4b23ae64d99539553c7f9a8b58",
-        "bd64bc7f0a866b349cf1038ed2ef51e26bba5c75b25332ac0442b7af77975fa4",
-        "6f3b3150362e3575ea81e41e3d076e86e91f3fed99ea2db8a1462174566883010e7f5af520ba9cc5bdab71d4e159f8cc54c320583d4689b913677b63e9368426"
       ]
     ),
     ( 10500,
@@ -166,14 +141,6 @@ expectedDigests =
         "b9b4c138a3603fb402ac34e1259731999d15f5d0c678ab0dde6962aa76d5a076",
         "784ab702566b2b194065957a15c26624a90a39ec611a4dc21739dfbf4b5831ffd573afb41221cc7c442d3fd0082337dfa7fae14ac1d2bf16bff5c381b6421f81"
       ]
-    ),
-    ( 14511,
-      [
-        "0d7326acd7a2bb7b595409d9ed7ab4a28420d3b948a0b676716c035c632d85bd",
-        "0dd3c8f64f8fc72aaaf435bc7b33ac13540cf4885e5bc4f9e9a716e8749d71bd05096b03f4332e267d77c9391798ad7f53a8b22a028ba34bc65a33e45ecba6c1",
-        "182ad9d9d462444be592af4511cc81bba97992367f4987738aba4548d73fab7b",
-        "407b920b89038d4ae07c535a0c234be620fbe942da99a629b2163ada4ef8bebe13a8dc7c3db92ef47fb1af8fd5f3bb6073c13ddc7cb6bb9a75c3765b54a85054"
-      ]
     )
   ]
 
@@ -186,4 +153,4 @@ main = do
     ["--print", rounds] -> do
       mapM_ putStrLn (digests (read rounds))
       die "printed"
-    _ -> die "usage: sha-digest <O0|Os|O1|O2> <native|llvm|wasm> | --print <rounds>"
+    _ -> die "usage: sha-digest <O0|Os|O1|O2> <native|wasm> | --print <rounds>"

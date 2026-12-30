@@ -10,10 +10,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, Iterator, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, Iterator, Optional, Sequence, Set
 
 from . import counters
 from .stats import StatsError, read_stats_file
@@ -289,9 +290,9 @@ def run_command_counted(
 ) -> subprocess.CompletedProcess:
     """``run_command`` that also says what the command cost.
 
-    The result has two more attributes: ``cpu_time_ns``, the user and system
-    time of the command and of the children it waited for, and
-    ``instructions``, which is ``None`` on a machine without counters. On
+    The result has three more attributes: ``wall_time_ns``; ``cpu_time_ns``,
+    the user and system time of the command and of the children it waited for;
+    and ``instructions``, which is ``None`` on a machine without counters. On
     Linux the instructions include every child. On macOS they are those of
     the command's own process, so the C compiler and the linker that a
     compiler starts are not in them. On macOS the command runs at fixed
@@ -311,6 +312,7 @@ def run_command_counted(
         measured.stdout.decode("utf-8", errors="replace"),
         measured.stderr.decode("utf-8", errors="replace"),
     )
+    completed.wall_time_ns = measured.wall_time_ns  # type: ignore[attr-defined]
     completed.cpu_time_ns = measured.cpu_time_ns  # type: ignore[attr-defined]
     completed.instructions = measured.instructions  # type: ignore[attr-defined]
     return completed
@@ -320,6 +322,28 @@ def run_measured_fixed(*arguments: Any, **options: Any) -> ProcessMeasurement:
     """``run_measured`` with a fixed address layout, for the runs of ``score``."""
     with fixed_address_layout():
         return run_measured(*arguments, **options)
+
+
+#: The commands ``run_command`` is waiting for, on any thread.
+_running: Set[subprocess.Popen] = set()
+_running_lock = threading.Lock()
+
+
+def kill_running_commands() -> None:
+    """Kill the process tree of every command that ``run_command`` waits for.
+
+    An interrupt reaches the main thread only, and a command has a session of
+    its own, so the ones other threads wait for would otherwise run on.
+    """
+    with _running_lock:
+        for process in _running:
+            # Not reaped: the thread that waits for the command does that.
+            # Without a return code the process still has its id.
+            if process.returncode is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
 
 
 def run_command(
@@ -349,6 +373,8 @@ def run_command(
         env=environment,
         start_new_session=True,
     ) as process:
+        with _running_lock:
+            _running.add(process)
         try:
             stdout, stderr = process.communicate(timeout=timeout_seconds)
         except BaseException:
@@ -357,39 +383,10 @@ def run_command(
             # else would stop the tree.
             _kill_process_group(process)
             raise
+        finally:
+            with _running_lock:
+                _running.discard(process)
     return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
-
-
-def remove_stale_cabal_semaphores(shared_memory: Path = Path("/dev/shm")) -> int:
-    """Delete the jobserver semaphores that killed cabal builds left behind.
-
-    Cabal names its ``-jsem`` semaphore ``cabal_semaphore_<one character>`` and
-    fails with ``semOpen: already exists`` when the name is taken. A build
-    killed on a timeout (SIGKILL to its process group) never unlinks it, so
-    they pile up in ``/dev/shm`` until every GHC compile on the machine fails,
-    which surfaced as a baseline guard error and no uploads. Nothing is
-    removed while any cabal process is alive, because it could own one.
-    Returns the number removed; a machine without ``/dev/shm`` removes none.
-    """
-    if not shared_memory.is_dir():
-        return 0
-    stale = sorted(shared_memory.glob("sem.cabal_semaphore_*"))
-    if not stale:
-        return 0
-    try:
-        running = subprocess.run(["pgrep", "-x", "cabal"], capture_output=True, check=False).returncode == 0
-    except OSError:
-        return 0
-    if running:
-        return 0
-    removed = 0
-    for path in stale:
-        try:
-            path.unlink()
-            removed += 1
-        except OSError:
-            pass
-    return removed
 
 
 def _kill_process_group(process: subprocess.Popen) -> None:

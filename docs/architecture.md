@@ -65,23 +65,19 @@ and `-Os` `aihc build` also compiles the whole program at once. A benchmark
 with `profile_argument` is run with that profile name as its last argument,
 and does a different amount of work in each profile.
 
-The GHC level and backend flag are carried by a `package *` stanza in the
-generated project file rather than by cabal's command-line `-O` and
-`--ghc-options`, which configure local packages only: dependencies were
-handed `--enable-optimization` (`-O1`) and never saw `-fllvm`, so a benchmark
-whose work lives in a Hackage dependency (`snappy-hs`, `aihc-cpp`) measured
-that dependency at `-O1` through the native backend in every profile and
-configuration. The stanza is part of a dependency's unit id, so each profile
-and backend builds its own store entry.
+The GHC level is carried by a `package *` stanza in the generated project
+file rather than by cabal's command-line `-O` and `--ghc-options`, which
+configure local packages only: dependencies were handed
+`--enable-optimization` (`-O1`), so a benchmark whose work lives in a Hackage
+dependency (`snappy-hs`, `aihc-cpp`) measured that dependency at `-O1` in
+every profile. The stanza is part of a dependency's unit id, so each profile
+builds its own store entry.
 
-The generated project also sets `jobs: $ncpus` and `semaphore: True`. Cabal
-already builds independent packages in parallel, but each GHC compiled its
-package's modules one at a time, while AIHC uses every core through `+RTS -N`.
-With the semaphore, cabal passes GHC a job server (`-jsem`) shared across the
-packages it builds, so modules compile in parallel without each package
-claiming every core. Neither field is part of a unit id. On a 12-core Mac it
-cut GHC native `-O2` compile time for arithmoi-factorise from 86 s to 60 s and
-for rasterific-scene from 194 s to 143 s.
+The generated project also sets `jobs` to the share of the cores that the
+runner gives the compile (`{threads}` in the compile template). It does not
+use cabal's `semaphore: True`, which lets GHC compile the modules of a package
+in parallel: cabal names that semaphore `cabal_semaphore_<one character>`, and
+builds that run at the same time fail when they pick the same name.
 
 The boot libraries GHC ships -- `text`, `bytestring`, `containers` and the
 rest -- are compiled once, when the GHC release is built, at that release's
@@ -98,36 +94,31 @@ the same plan. A benchmark that only uses `base` is therefore unchanged.
 
 ### Core libraries
 
-Most of that rebuild happens before the clock starts. `core_libraries` in
+Most of that rebuild happens before the benchmarks compile. `core_libraries` in
 `benchmark.json` names a package, `core/`, whose only job is to depend on the
 libraries nearly every benchmark shares: `array`, `binary`, `bytestring`,
 `containers`, `deepseq`, `exceptions`, `filepath`, `mtl`, `os-string`,
 `parsec`, `stm`, `text` and `transformers` (the boot libraries the benchmarks
 use) plus `primitive`, `vector` and `vector-stream`. Building it installs them
 into each compiler's store, and a benchmark's compile then finds them there.
-Its compile time covers its own code and the dependencies outside that set:
-`fgl` for `fgl-queries`, `JuicyPixels` and `zlib` for `juicypixels-jpeg`.
-
-Timing every library made a commit cost what its biggest dependency trees
-cost, twelve times over. Every AIHC cell rebuilt `text`, `containers` and
-`vector` for every benchmark, profile and backend. With GHC's baselines reused,
-compiling still took 4.4 to 6.4 hours of a commit on worker-nuc (2026-11-16 to
-2026-11-24). Those libraries are not what a benchmark asks about. A benchmark
-that wants a library's compile time measured, as `fgl-queries` does for `fgl`,
-simply does not list it as core.
+The other dependencies go into the same store, so benchmarks that have one in
+common share it too, but only when the first compile is done with it before
+the next one starts to need it. The core libraries are built first because
+every compile needs them at once.
 
 - AIHC: `_install_aihc_core` builds the core package into each commit's
   store, once per target, collector and level, after `core-libs`.
-  `_archive_store` then snapshots the store with it, and every cell starts
-  from that snapshot.
+  Every cell of the commit compiles into that store.
 - GHC: `prepare_ghc_core_stores` builds the core package with each
   configuration's own compile command into a store under
   `.cache/ghc-core-stores`. GHC does not change with the commit, so the
   store is kept until the command, the toolchains, the core package or
   `compile_with_cabal.py` change, and it is built only when a GHC cell
   actually has to compile (most commits reuse every baseline).
-  `with_ghc_core_stores` points each GHC cell at its configuration's store,
-  restored from its archive before the compile like AIHC's.
+  `with_ghc_core_stores` points each GHC cell at its configuration's store.
+  An archive keeps the store as it was built, and each commit starts from it:
+  cabal registers a package after it moves it into the store, so a compile
+  killed in between leaves a store in which that package never works again.
 
 A store entry is reused only when a benchmark's plan asks for exactly that
 unit, so the pins have to agree. `core/aihc.lock` carries the version,
@@ -138,22 +129,39 @@ GHC side `--core-freeze` pins the core libraries in the generated project and
 takes the later of the two index states. It doesn't pin the ones GHC cannot
 rebuild: 9.14.1's `template-haskell` reaches `deepseq`, so `deepseq` stays as
 GHC shipped it, as it does for every benchmark. A mismatch does not break a
-benchmark. It just rebuilds that library inside the timed compile again,
-which is why the tests guard it.
+benchmark. It just builds that library again, which is why the tests guard it.
 
 If a core build fails for one target or configuration, the runner warns and
 carries on. That configuration's cells then build the core libraries
 themselves, slower but still measured.
 
-A timed compile still builds the libraries outside the core set before it
-reaches the benchmark. Even so, `measurement.compile_timeout_seconds`
-is 600: a compile that takes ten minutes is recorded as `compile_timed_out`, a
-failure, not a result. Compiles run one at a time, and a run uploads nothing
-until every cell of the commit is done, so a few slow compiles held a whole
-commit back. On 2026-11-24 AIHC's LLVM builds took up to 45 minutes each,
-and no worker finished a commit overnight. Preparing the commit (building the
-compiler, its store and the Wasm linker, refreshing cabal's index) has its own
-`setup_timeout_seconds` of 1800, which stays out of the experiment identity.
+### Parallel compiles
+
+`compile_cells` compiles `--jobs` cells at the same time, by default half of
+the cores with 6 GiB of memory for each (`default_jobs`). The compilers divide
+the cores: `{threads}` in a compile template is the cores divided by the
+jobs. The cells of one benchmark differ in target or level, which are part of
+a store entry's identity, so neighbours in the list rarely build the same
+entry at the same time. When they do, both compilers put a finished package
+into the store with a rename, and the second one uses the entry of the first.
+
+Until ai-haskell-compiler/aihc#4706, two AIHC processes that needed the same
+Hackage release both unpacked it into `~/.cache/aihc/hackage` and deleted each
+other's files. For a commit without that fix each concurrent compile gets a
+release cache of its own under `.cache/aihc-release-caches`
+(`release_cache_directory`), with a link to the machine's one Hackage index.
+
+A `MachineFault` or an interrupt stops the compiles that still run before the
+runner goes on.
+
+`measurement.compile_timeout_seconds` is 1800: a compile that takes half an
+hour is recorded as `compile_timed_out`, a failure, not a result. A run uploads
+nothing until every cell of the commit is done, so a few slow compiles hold a
+whole commit back. The limit is for a compile that has only its share of the
+machine; it was 600 when compiles ran one at a time. Preparing the commit
+(building the compiler, its store and the Wasm linker, refreshing cabal's
+index) has its own `setup_timeout_seconds` of 1800, which stays out of the
+experiment identity.
 
 `run_command` starts every command in a session of its own and kills the whole
 process group on timeout. `subprocess.run` kills only the direct child and then
@@ -161,25 +169,18 @@ waits for the pipes to close. Under `compile_with_cabal.py` those pipes are
 held by cabal and ghc, so the old timeout returned only once the build had
 finished anyway.
 
-That makes each compile's starting state part of the measurement. Without a
-core store, cabal gets a private store per configuration under the build
-directory, and `compile_one` deletes that directory before every compile, so
-each one starts empty. A GHC core store, and AIHC's store, are shared by
-every cell that uses them, so
-`_archive_store` snapshots it as preparation left it and `_restore_store`
-puts it back before each compile; otherwise the second benchmark to use
-`bytestring` in a configuration would find it already installed and its
-compile time would not include installing it, while GHC's would. A store
-records absolute paths, so it is restored to the path it was built at rather
-than copied per cell.
+`compile_one` deletes the build directory and the artifact of a cell before
+it compiles, so nothing of the program itself is left from an earlier run.
+`score` is the exception to the shared store: it weighs what a compile costs,
+so each of its cells starts from its own copy of the prepared store
+(`with_own_store`).
 
 After a successful compile the runner strips the artifact in place before
 recording `artifact_size`: `llvm-strip` for native binaries, `wasm-tools strip
 --all` for Wasm. The Wasm tool is the only one of the three in the flake that
 parses the component AIHC emits, and `--all` removes the `name` and
 `producers` sections that hold nearly all strippable bytes in both the AIHC
-component and the GHC module. Stripping runs outside the timed compile, so
-`compile_time` still measures the compiler alone.
+component and the GHC module.
 
 ## Toolchains
 
@@ -189,27 +190,26 @@ The flake builds the GHC wrappers once and exports their directory as
 cross-compiler, pinned as a flake input, whose programs run under Wasmtime with
 `+RTS -t` statistics like the native ones. A configuration with a `precompile`
 template (every Wasm one: `wasmtime compile -o {precompiled} {artifact}`) has
-it run after the timed compile and the strip, outside `compile_time`, and its
-`run` template executes `{precompiled}` (the artifact with a `.cwasm` suffix)
-with `--allow-precompiled`, so wall time measures the program rather than
-Cranelift. `artifact_size` is still the stripped Wasm. The runner never invokes `nix run` on
-this repository itself: doing so copied the working tree, including `.cache`,
-into the Nix store on every compile and raced with the AIHC store preparation
-writing there. The toolchain versions are pinned by `flake.lock`, which is part
-of the experiment ID.
+it run after the strip, and its `run` template executes `{precompiled}` (the
+artifact with a `.cwasm` suffix) with `--allow-precompiled`, so wall time
+measures the program rather than Cranelift. `artifact_size` is still the
+stripped Wasm. The runner never invokes `nix run` on this repository itself:
+doing so copied the working tree, including `.cache`, into the Nix store on
+every compile and raced with the AIHC store preparation writing there. The
+toolchain versions are pinned by `flake.lock`, which is part of the experiment
+ID.
 
 ## Compiling with AIHC
 
-Only the current `aihc` command line is supported, so the runner probes
-nothing beyond starting it. It builds the commit's compiler once, before
-anything is timed: `nix eval` names the derivations behind the flake's `aihc`
-app, `nix build --out-link .cache/gcroots/aihc` builds and roots them in one
-step, and every AIHC command of the commit runs that program by its absolute
-path. No `nix` runs inside a timed compile, so a compile time carries no flake
-evaluation and no build, and the garbage collector cannot take the compiler
-away halfway through a commit. A commit whose compiler does not evaluate,
-build or start is recorded as `build_failed`. Commits older than `aihc_since`
-predate that command line and are never planned.
+Only the current `aihc` command line is supported, so the runner probes nothing
+beyond starting it. It builds the commit's compiler once, before anything is
+timed: `nix eval` names the derivations behind the flake's `aihc` app, `nix
+build --out-link .cache/gcroots/aihc` builds and roots them in one step, and
+every AIHC command of the commit runs that program by its absolute path. No
+`nix` runs while the programs compile, and the garbage collector cannot take
+the compiler away halfway through a commit. A commit whose compiler does not
+evaluate, build or start is recorded as `build_failed`. Commits older than
+`aihc_since` predate that command line and are never planned.
 
 Before the compiler is used it is checked: `nix store verify` compares its
 closure with the hashes Nix recorded, and on macOS `codesign --verify
@@ -244,10 +244,10 @@ otherwise looks for a bare `hsc2hs` on `PATH`, which the runner's environment
 does not have, and dependencies such as `unix`, `directory` and `time` are
 `.hsc` packages.
 
-The native and LLVM GHC configurations use the default GMP `ghc-bignum`
+The native GHC configurations use the default GMP `ghc-bignum`
 backend. The Wasm GHC is `native-bignum` by construction, since there is no
 GMP for `wasm32`, so Wasm ratios compare against a native-bignum GHC while the
-other backends compare against GMP.
+native ones compare against GMP.
 
 Before the parallel compilation phase the runner creates a store scoped to the
 suite key, platform, and commit. It prepares each selected target/GC runtime
@@ -263,9 +263,7 @@ worktree, which would otherwise make it a local package that `install` builds
 in place under the source tree, while `aihc build` resolves it as a core
 standin and looks for it in the store. The store key is the same either way,
 since it hashes the package and the build rather than how it was named. GHC
-gets its boot libraries for free, so this keeps the timed compile comparable:
-what remains inside it is the benchmark and its non-boot Hackage
-dependencies, exactly what `cabal build` compiles there. Runtime preparation
+gets its boot libraries for free. Runtime preparation
 and library installation run per target, so a failure for one target (for
 example a missing WASI sysroot) is recorded on that target's AIHC cells only.
 The flake exports `AIHC_WASM_SYSROOT`, built from the nixpkgs `wasilibc` the
@@ -312,11 +310,9 @@ A benchmark may also carry its own `process_timeout_seconds`, overriding the
 suite-wide one for a sweep that legitimately runs for seconds; being part of
 the benchmark definition, it too affects only that benchmark's identity.
 Likewise, a benchmark may carry its own `compile_timeout_seconds`, overriding
-`measurement.compile_timeout_seconds` for its compiles only. `aihc-tc-bench`
-sets 1800: it links all of `aihc-resolve` and `aihc-tc` into one program,
-and at `-O2` with LLVM both AIHC and GHC took more than 600 seconds for it.
-Each such compile holds up its commit for as long as it runs, so keep the
-override for benchmarks that need it. The
+`measurement.compile_timeout_seconds` for its compiles only. No benchmark
+does at the moment. Such a compile holds up its commit for as long as it
+runs, so keep the override for benchmarks that need it. The
 same holds for `unsupported_backends`, the backends a benchmark's program
 cannot run on: its cells for those backends are recorded unavailable with
 the reason `unsupported_backend` and never compiled, while every other
@@ -343,7 +339,7 @@ results[]
   configuration
   compiler_family / compiler_version / compiler_variant
   backend / gc / optimization
-  compile                 status, wall_time_ns, artifact_bytes, cached
+  compile                 status, artifact_bytes, stripped, precompiled
   measurement
     status
     samples[]             wall_time_ns, cpu_time_ns, peak_rss_bytes,
@@ -355,11 +351,10 @@ results[]
 Metrics carry their own name, unit, status, estimate, and samples. The
 invocation metrics are `wall_time`, `cpu_time`, `peak_rss`, `peak_heap`,
 `allocated_bytes`, `gc_count`, `gc_time`, `gc_max_pause`, `instructions` and
-`cycles`; `compile_time` and
-`artifact_size` describe the compilation. A metric the process could not
-report has status `unavailable` and a null estimate. `allocated_bytes` and
-`gc_count` are expected to be identical across invocations and are marked
-`nondeterministic` when they are not.
+`cycles`; `artifact_size` describes the compiled program. A metric the process
+could not report has status `unavailable` and a null estimate.
+`allocated_bytes` and `gc_count` are expected to be identical across
+invocations and are marked `nondeterministic` when they are not.
 
 ## Measurement
 

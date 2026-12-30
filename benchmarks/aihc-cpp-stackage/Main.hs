@@ -57,7 +57,7 @@ main = do
     [corpus, "--modules", count] -> sweep corpus (Just (read count)) False >>= putStrLn
     [corpus, "--report"] -> sweep corpus Nothing True >>= putStrLn
     _ -> do
-      hPutStrLn stderr "usage: aihc-cpp-stackage <corpus directory> (<O0|Os|O1|O2> <native|llvm|wasm> | --modules <count> | --report)"
+      hPutStrLn stderr "usage: aihc-cpp-stackage <corpus directory> (<O0|Os|O1|O2> <native|wasm> | --modules <count> | --report)"
       exitFailure
 
 -- | Modules per backend and profile, and the tally a correct build prints for
@@ -66,12 +66,10 @@ main = do
 work :: String -> String -> Maybe (Int, String)
 work backend profile
   | backend == "native" = lookup profile nativeWork >>= withTally
-  | backend == "llvm" = lookup profile llvmWork >>= withTally
   | backend == "wasm" = lookup profile wasmWork >>= withTally
   | otherwise = Nothing
   where
     nativeWork = [("O0", 25), ("Os", 74), ("O1", 727), ("O2", 1145)]
-    llvmWork = [("O0", 7), ("Os", 71), ("O1", 554), ("O2", 1151)]
     wasmWork = [("O0", 5), ("Os", 15), ("O1", 177), ("O2", 341)]
     withTally count = (,) count <$> lookup count tallies
 
@@ -79,17 +77,13 @@ work backend profile
 tallies :: [(Int, String)]
 tallies =
   [ (5, "modules=5 ok=5 errored=0 bytes=43016"),
-    (7, "modules=7 ok=7 errored=0 bytes=80932"),
     (15, "modules=15 ok=15 errored=0 bytes=207447"),
     (25, "modules=25 ok=25 errored=0 bytes=214765"),
-    (71, "modules=71 ok=70 errored=1 bytes=1166764"),
     (74, "modules=74 ok=73 errored=1 bytes=1212836"),
     (177, "modules=177 ok=175 errored=2 bytes=2756184"),
     (341, "modules=341 ok=338 errored=3 bytes=4719540"),
-    (554, "modules=554 ok=550 errored=4 bytes=8039772"),
     (727, "modules=727 ok=723 errored=4 bytes=10736869"),
-    (1145, "modules=1145 ok=1134 errored=11 bytes=16389479"),
-    (1151, "modules=1151 ok=1143 errored=8 bytes=17704959")
+    (1145, "modules=1145 ok=1134 errored=11 bytes=16389479")
   ]
 
 -- | @count@ elements spread evenly over the list: the middle one of each of

@@ -59,10 +59,9 @@ async function seedRun(ordinal: number, runId: string, wall: number, inheritedFr
   const cells: Array<[string, string, string, string, number, string, string, string, number | null]> = [
     ["aihc-native-semispace-O2", "aihc", sha(ordinal), "O2", 0, "wall_time", "ns", "ok", wall],
     ["aihc-native-semispace-O2", "aihc", sha(ordinal), "O2", 0, "peak_heap", "byte", "unavailable", null],
-    ["aihc-native-semispace-O2", "aihc", sha(ordinal), "O2", 0, "compile_time", "ns", "ok", 3000],
     ["aihc-native-semispace-O2", "aihc", sha(ordinal), "O2", 0, "artifact_size", "byte", "ok", 5000],
     ["ghc-9.14.1-native-O2", "ghc", "9.14.1", "O2", 1, "wall_time", "ns", "ok", 100],
-    ["ghc-9.14.1-native-O2", "ghc", "9.14.1", "O2", 1, "compile_time", "ns", "ok", 1000],
+    ["ghc-9.14.1-native-O2", "ghc", "9.14.1", "O2", 1, "artifact_size", "byte", "ok", 2500],
     ["ghc-9.14.1-native-O0", "ghc", "9.14.1", "O0", 1, "wall_time", "ns", "ok", 400],
   ];
   for (const [configuration, family, version, profile, baseline, metric, unit, status, estimate] of cells) {
@@ -121,12 +120,11 @@ describe("perf.aihc.app API", () => {
     expect(machine).toMatchObject({ machine_id: MACHINE, measured: 2, inherited: 0, total_commits: 4 });
     expect(body).toMatchObject({ first_ordinal: 1, head_ordinal: 4, total_commits: 4 });
     expect(machine.latest.sha).toBe(sha(4));
-    expect(machine.ratios).toHaveLength(6);
+    expect(machine.ratios).toHaveLength(4);
     expect(machine.ratios).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ benchmark: "fib", configuration: "aihc-native-semispace-O2", metric: "wall_time", value: 180, baseline_value: 100, ratio: 1.8 }),
-        expect.objectContaining({ benchmark: "fib", configuration: "aihc-native-semispace-O2", metric: "compile_time", value: 3000, baseline_value: 1000, ratio: 3 }),
-        expect.objectContaining({ benchmark: "fib", configuration: "aihc-native-semispace-O2", metric: "artifact_size", value: 5000, baseline_value: null, ratio: null }),
+        expect.objectContaining({ benchmark: "fib", configuration: "aihc-native-semispace-O2", metric: "artifact_size", value: 5000, baseline_value: 2500, ratio: 2 }),
         expect.objectContaining({ benchmark: "ack", configuration: "aihc-native-semispace-O2", metric: "wall_time", value: 300, baseline_value: 100, ratio: 3 }),
       ]),
     );
@@ -136,7 +134,7 @@ describe("perf.aihc.app API", () => {
     const old = (await get(`/api/overview?suite=${OLD_SUITE}`)).body;
     expect(old.suite).toBe(OLD_SUITE);
     expect(old.machines[0]).toMatchObject({ measured: 3, inherited: 1 });
-    expect(old.machines[0].ratios).toHaveLength(3);
+    expect(old.machines[0].ratios).toHaveLength(2);
     const single = (await get(`/api/overview?experiment=${ACK}`)).body;
     expect(single).toMatchObject({ suite: ACK, benchmarks: {} });
     expect(single.machines[0].ratios.every((row: any) => row.benchmark === "ack")).toBe(true);
@@ -196,7 +194,7 @@ describe("perf.aihc.app API", () => {
       results: [
         { benchmark: "ack", configuration: "aihc-native-semispace-O2", compiler_family: "aihc", backend: "native", optimization: "O2", compile: { status: "compiled" }, measurement: { status: "measured", metrics: [] } },
         {
-          benchmark: "ack", configuration: "aihc-llvm-semispace-O2", compiler_family: "aihc", backend: "llvm", optimization: "O2",
+          benchmark: "ack", configuration: "aihc-wasm-semispace-O2", compiler_family: "aihc", backend: "wasm", optimization: "O2",
           compile: { status: "compile_failed", exit_code: 1, stderr: "build  ack (executable)\naihc: user error (non-direct expression remained in a CPS bind)\n" },
           measurement: { status: "unavailable", reason: "compile_failed" },
         },
@@ -212,7 +210,7 @@ describe("perf.aihc.app API", () => {
     await env.RAW.put(key, await new Response(body).arrayBuffer(), { httpMetadata: { contentType: "application/json", contentEncoding: "gzip" } });
 
     const expected = [
-      expect.objectContaining({ configuration: "aihc-llvm-semispace-O2", stage: "compile", status: "compile_failed", message: "aihc: user error (non-direct expression remained in a CPS bind)", envelope_key: key, run_id: "run-ack-4" }),
+      expect.objectContaining({ configuration: "aihc-wasm-semispace-O2", stage: "compile", status: "compile_failed", message: "aihc: user error (non-direct expression remained in a CPS bind)", envelope_key: key, run_id: "run-ack-4" }),
       expect.objectContaining({ configuration: "aihc-wasm-semispace-O2", stage: "run", status: "run_failed", message: "killed by signal 11", backend: "wasm" }),
       expect.objectContaining({ configuration: "aihc-native-semispace-O1", stage: "run", status: "timed_out", message: "timed out" }),
     ];

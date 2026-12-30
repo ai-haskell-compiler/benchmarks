@@ -39,7 +39,6 @@ payload blockCount = ByteString.pack (concatMap block [0 .. blockCount - 1])
 workSize :: String -> String -> Maybe Int
 workSize backend profile
   | backend == "native" = lookup profile [("O0", 5861), ("Os", 16754), ("O1", 65000), ("O2", 64866)]
-  | backend == "llvm" = lookup profile [("O0", 1550), ("Os", 15886), ("O1", 59583), ("O2", 64464)]
   | backend == "wasm" = lookup profile [("O0", 1162), ("Os", 4395), ("O1", 35180), ("O2", 36392)]
   | otherwise = Nothing
 
@@ -48,7 +47,7 @@ main = do
   args <- getArgs
   blockCount <- case args of
     [profile, backend] | Just size <- workSize backend profile -> pure size
-    _ -> die "usage: snappy-roundtrip <O0|Os|O1|O2> <native|llvm|wasm>"
+    _ -> die "usage: snappy-roundtrip <O0|Os|O1|O2> <native|wasm>"
   let bytes = payload blockCount
       compressed = compress bytes
       ok = case decompress compressed of

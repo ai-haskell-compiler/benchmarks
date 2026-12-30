@@ -58,28 +58,22 @@ checksum side count =
 work :: String -> String -> Maybe ((Int, Int), Word64)
 work backend profile
   | backend == "native" = lookup profile native >>= withChecksum
-  | backend == "llvm" = lookup profile llvm >>= withChecksum
   | backend == "wasm" = lookup profile wasm >>= withChecksum
   | otherwise = Nothing
   where
     native = [("O0", (128, 44)), ("O1", (512, 127)), ("O2", (512, 457)), ("Os", (512, 37))]
-    llvm = [("O0", (128, 14)), ("O1", (512, 122)), ("O2", (512, 437)), ("Os", (512, 27))]
     wasm = [("O0", (128, 10)), ("O1", (512, 32)), ("O2", (512, 147)), ("Os", (128, 33))]
     withChecksum size = (,) size <$> lookup size checksums
 
 checksums :: [((Int, Int), Word64)]
 checksums =
   [ ((128, 10), 18297795739511574903),
-    ((128, 14), 12881179206964656257),
     ((128, 33), 3293900672520536389),
     ((128, 44), 1533180141772541161),
-    ((512, 27), 4455728164479878308),
     ((512, 32), 5028397493636706475),
     ((512, 37), 1183050844405603531),
-    ((512, 122), 584517334351594943),
     ((512, 127), 13908656513540905950),
     ((512, 147), 3722399214175554460),
-    ((512, 437), 4703117849756364425),
     ((512, 457), 2340685759538614846)
   ]
 
@@ -90,4 +84,4 @@ main = do
     ["--print", s, c] | Just side <- readMaybe s, Just count <- readMaybe c, side > 0, count >= 0 -> print (checksum side count)
     [profile, backend] | Just ((side, count), expected) <- work backend profile ->
       if checksum side count == expected then putStrLn "ok" else die "checksum mismatch"
-    _ -> die "usage: rasterific-scene <O0|O1|O2|Os> <native|llvm|wasm> | --print <side> <shape count>"
+    _ -> die "usage: rasterific-scene <O0|O1|O2|Os> <native|wasm> | --print <side> <shape count>"

@@ -130,7 +130,6 @@ checksum count = foldl' metrics 14695981039346656037 (pairs count)
 work :: String -> String -> Maybe (Int, Word64)
 work backend profile
   | backend == "native" = lookup profile [("O0", 46), ("Os", 222), ("O1", 6161), ("O2", 9420)] >>= withChecksum
-  | backend == "llvm" = lookup profile [("O0", 15), ("Os", 190), ("O1", 4978), ("O2", 9268)] >>= withChecksum
   | backend == "wasm" = lookup profile [("O0", 10), ("Os", 38), ("O1", 858), ("O2", 4417)] >>= withChecksum
   | otherwise = Nothing
   where
@@ -140,16 +139,12 @@ work backend profile
 checksums :: [(Int, Word64)]
 checksums =
   [ (10, 13056069390399021988),
-    (15, 11722962743175683270),
     (38, 825167881511299110),
     (46, 5971729258379750177),
-    (190, 2849018165428523716),
     (222, 8342560216852441988),
     (858, 2942040023421397496),
     (4417, 13094681849556672118),
-    (4978, 12862525404587672419),
     (6161, 50228809813957153),
-    (9268, 6980955639027173225),
     (9420, 10510527582186312058)
   ]
 
@@ -161,5 +156,5 @@ main = do
     ["--print", count] -> do
       print (checksum (read count))
       die "printed"
-    _ -> die "usage: string-metrics <O0|Os|O1|O2> <native|llvm|wasm> | --print <pairs>"
+    _ -> die "usage: string-metrics <O0|Os|O1|O2> <native|wasm> | --print <pairs>"
   putStrLn (if checksum count == expected then "ok" else "fail")

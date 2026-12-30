@@ -4,11 +4,12 @@ import sys
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from aihc_bench import counters
 from aihc_bench.counters import CounterSession
-from aihc_bench.process import remove_stale_cabal_semaphores, run_command, run_command_counted, run_measured, run_measured_fixed, utf8_locale
+from aihc_bench.process import kill_running_commands, run_command, run_command_counted, run_measured, run_measured_fixed, utf8_locale
 
 
 @unittest.skipUnless(hasattr(__import__("os"), "wait4"), "wait4 is required")
@@ -200,15 +201,18 @@ class OpenFilesLimitTests(unittest.TestCase):
             resource.setrlimit(resource.RLIMIT_NOFILE, original)
 
 
-class StaleSemaphoreTests(unittest.TestCase):
-    def test_removes_only_cabal_semaphores(self):
-        with tempfile.TemporaryDirectory() as directory:
-            shm = Path(directory)
-            (shm / "sem.cabal_semaphore_F").write_text("")
-            (shm / "sem.cabal_semaphore_a").write_text("")
-            (shm / "sem.other").write_text("")
-            self.assertEqual(remove_stale_cabal_semaphores(shm), 2)
-            self.assertEqual([path.name for path in shm.iterdir()], ["sem.other"])
-
-    def test_missing_directory_removes_nothing(self):
-        self.assertEqual(remove_stale_cabal_semaphores(Path("/nonexistent-shm")), 0)
+class KillRunningCommandsTests(unittest.TestCase):
+    def test_a_command_of_another_thread_ends_with_its_children(self):
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(1) as pool:
+            started = Path(directory) / "pid"
+            command = pool.submit(run_command, ["sh", "-c", f"sleep 60 & echo $! > {started}; wait"], Path(directory), 60)
+            while not (started.is_file() and started.read_text().strip()):
+                time.sleep(0.01)
+            # The child holds the pipes, so the command ends only when both do.
+            # More than once, as ``compile_cells`` does it: the command can
+            # start a moment before the thread that waits for it says so.
+            deadline = time.monotonic() + 10
+            while not command.done() and time.monotonic() < deadline:
+                kill_running_commands()
+                time.sleep(0.01)
+            self.assertEqual(command.result(timeout=0).returncode, -9)

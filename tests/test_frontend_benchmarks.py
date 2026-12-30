@@ -72,7 +72,7 @@ class FrontendBenchmarkTests(unittest.TestCase):
         workloads = json.loads((ROOT / "corpus/frontend/workloads.json").read_text())
         self.assertEqual(set(workloads), {"resolve", "tc"})
         for phase, backends in workloads.items():
-            self.assertEqual(set(backends), {"native", "llvm", "wasm"})
+            self.assertEqual(set(backends), {"native", "wasm"})
             for backend, profiles in backends.items():
                 self.assertEqual(set(profiles), {"O0", "Os", "O1", "O2"})
                 for cell in profiles.values():

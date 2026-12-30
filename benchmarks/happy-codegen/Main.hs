@@ -81,26 +81,21 @@ checksum n = do
 work :: String -> String -> Maybe (Int, Word64)
 work backend profile
   | backend == "native" = lookup profile native >>= withChecksum
-  | backend == "llvm" = lookup profile llvm >>= withChecksum
   | backend == "wasm" = lookup profile wasm >>= withChecksum
   | otherwise = Nothing
   where
     native = [("O0", 20), ("O1", 70), ("O2", 86), ("Os", 35)]
-    llvm = [("O0", 10), ("O1", 69), ("O2", 75), ("Os", 35)]
     wasm = [("O0", 8), ("O1", 35), ("O2", 42), ("Os", 16)]
     withChecksum n = (,) n <$> lookup n checksums
 
 checksums :: [(Int, Word64)]
 checksums =
   [ (8, 1174115982843427320),
-    (10, 4106818691694562354),
     (16, 2044818632734809475),
     (20, 2139914060307180272),
     (35, 6547974318304267630),
     (42, 3409190070512865098),
-    (69, 10625813991079395451),
     (70, 4069862085209729981),
-    (75, 4522139065345634902),
     (86, 357067594247069190)
   ]
 
@@ -111,4 +106,4 @@ main = do
     ["--print", value] | Just n <- readMaybe value, n > 0 -> either die print (checksum n)
     [profile, backend] | Just (n, expected) <- work backend profile ->
       if checksum n == Right expected then putStrLn "ok" else die "checksum mismatch"
-    _ -> die "usage: happy-codegen <O0|O1|O2|Os> <native|llvm|wasm> | --print <positive family count>"
+    _ -> die "usage: happy-codegen <O0|O1|O2|Os> <native|wasm> | --print <positive family count>"
