@@ -34,7 +34,7 @@ import shutil
 import struct
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence
 
@@ -71,6 +71,8 @@ class Compiler:
     program: Path
     #: The store path ``program`` lives in, held by a garbage collector root.
     store_path: Path
+    #: See ``takes_dependency_level``.
+    dependency_level: bool = False
 
 
 STORE_DIR = "/nix/store"
@@ -120,7 +122,18 @@ def build_compiler(worktree: Path, platform_id: str, link: Path, timeout_seconds
         )
     compiler = Compiler(program=Path(program), store_path=store_path)
     _probe(compiler, worktree, timeout_seconds)
-    return compiler
+    return replace(compiler, dependency_level=takes_dependency_level(compiler.program, worktree, timeout_seconds))
+
+
+def takes_dependency_level(program: Path, cwd: Path, timeout_seconds: float) -> bool:
+    """Whether the compiler has the option ``--dependency-optimization``.
+
+    It has the option since ai-haskell-compiler/aihc#5212. An older compiler
+    refuses the option and gives the level of ``-O`` to all packages. The
+    compiler itself gives the answer, because ``score --compiler`` takes a
+    program that no commit names.
+    """
+    return "--dependency-optimization" in run_command([str(program), "build", "--help"], cwd, timeout_seconds).stdout
 
 
 def _evaluate_app(worktree: Path, platform_id: str, timeout_seconds: float) -> tuple:

@@ -28,7 +28,7 @@ from .git_history import GitError, create_worktree, remove_worktree
 from .measurement import INVOCATION_METRICS, _sample_record, run_status
 from .process import ProcessMeasurement, run_measured
 from .runner import Cell, build_cells, compile_cells, compile_parallelism, compiler_root, release_cache_directory, _prepare_aihc_store, with_own_store
-from .toolchain import CompilerDoesNotBuild, build_compiler
+from .toolchain import CompilerDoesNotBuild, build_compiler, takes_dependency_level
 from .schema import new_run_id, utc_now
 from .wasm_sysroot import wasm_environment_for_commit
 
@@ -184,13 +184,15 @@ def build_side_cells(
     timeout = float(config["setup_timeout_seconds"])
     if side.compiler is not None:
         program = side.compiler
+        dependency_level = takes_dependency_level(program, side.worktree, timeout)
         log(f"[{side.label}] using the compiler {program}")
     else:
         log(f"[{side.label}] building the compiler")
         try:
-            program = build_compiler(side.worktree, platform_id, compiler_root(root, f"compare-{_side_key(side)}"), timeout).program
+            compiler = build_compiler(side.worktree, platform_id, compiler_root(root, f"compare-{_side_key(side)}"), timeout)
         except CompilerDoesNotBuild as error:
             raise CompareError(f"[{side.label}] the compiler does not build:\n{error.detail[-2000:]}") from error
+        program, dependency_level = compiler.program, compiler.dependency_level
     checkout = side.worktree
     if isolated:
         program = copy_of_compiler(program, root / ".cache" / "compare-compilers" / _side_key(side))
@@ -205,7 +207,9 @@ def build_side_cells(
     # core library, each compile of this side builds it, and the score is wrong.
     missing: List[str] = []
     options: Dict[str, Any] = {"missing": missing} if isolated else {}
-    setup_errors = _prepare_aihc_store(config, platform_id, checkout, root, store, timeout, compiler=program, **options)
+    setup_errors = _prepare_aihc_store(
+        config, platform_id, checkout, root, store, timeout, compiler=program, dependency_level=dependency_level, **options
+    )
     if missing:
         raise CompareError(f"[{side.label}] the store does not have all core libraries, thus the score would be wrong:\n" + "\n".join(missing))
     for target, detail in setup_errors.items():
@@ -222,6 +226,7 @@ def build_side_cells(
         aihc_setup_errors=setup_errors,
         threads=threads,
         compiler=program,
+        dependency_level=dependency_level,
     )
     if isolated:
         copies = store.with_name(f"{store.name}-cells")

@@ -175,7 +175,8 @@ def run_commit(
         aihc_store = root / ".cache" / "aihc-stores" / suite / platform_id / commit["sha"]
         with phases.timing("aihc_store"):
             aihc_setup_errors = _prepare_aihc_store(
-                config, platform_id, worktree, root, aihc_store, setup_timeout, compiler=compiler.program
+                config, platform_id, worktree, root, aihc_store, setup_timeout, compiler=compiler.program,
+                dependency_level=compiler.dependency_level,
             )
 
         jobs, threads = compile_parallelism(jobs, len(experiments) * len(config["configurations"]))
@@ -190,6 +191,7 @@ def run_commit(
             aihc_setup_errors=aihc_setup_errors,
             threads=threads,
             compiler=compiler.program,
+            dependency_level=compiler.dependency_level,
             wasi_http=bool(wasm_environment),
         )
         reused = reusable_baselines(database, config, experiments, platform_id, environment)
@@ -521,6 +523,7 @@ def build_cells(
     aihc_setup_errors: Optional[Dict[str, str]] = None,
     threads: Optional[int] = None,
     compiler: Optional[Path] = None,
+    dependency_level: bool = False,
     wasi_http: bool = False,
 ) -> List[Cell]:
     """One cell per benchmark and configuration.
@@ -528,6 +531,8 @@ def build_cells(
     ``compiler`` is the built ``aihc`` that ``{aihc}`` in a compile command
     names; see ``toolchain.build_compiler``. ``threads`` is what ``{threads}``
     names: how many threads one compile uses, by default every core.
+    ``dependency_level`` says that the compiler takes the options of
+    ``dependency_level_options``.
     ``wasi_http`` says the commit's Wasm components import ``wasi:http`` (see
     ``wasm_sysroot``), which the host must then provide; the AIHC Wasm run
     commands get ``-S http`` beside the ``-S cli`` they carry, here rather
@@ -620,6 +625,7 @@ def build_cells(
                     compile_command = _without_gc_option(compile_command)
                 if aihc_store is not None:
                     compile_command.extend(["--store", str(aihc_store)])
+                compile_command.extend(dependency_level_options(configuration["optimization"], dependency_level))
                 # Each cell compiles in its own build root; the default
                 # .aihc-target inside the worktree races between parallel cells.
                 compile_command.extend(["--build-root", str(build_dir)])
@@ -809,6 +815,27 @@ def _without_gc_option(command: List[str]) -> List[str]:
             continue
         trimmed.append(part)
     return trimmed
+
+
+#: Gives the level of the profile to the dependencies at ``-O0``.
+DEPENDENCIES_AT_O0 = "--dependency-optimization=0"
+
+
+def dependency_level_options(optimization: str, dependency_level: bool) -> List[str]:
+    """The options that compile the dependencies of a package at the level of the profile.
+
+    Most of the code of many benchmarks is in their dependencies, and the GHC
+    side compiles the dependencies at the level of the profile. ``aihc`` does
+    the same at each level but ``-O0``: there, its default for the
+    dependencies is ``-O1``. ``dependency_level`` says whether the compiler
+    has the option (``toolchain.takes_dependency_level``).
+
+    Each command that fills a store or reads it needs these options, because
+    the level is a part of the key of a store entry. They are not in
+    ``benchmark.json``, because the experiment ids hash its configurations,
+    and the level of the dependencies did not change.
+    """
+    return [DEPENDENCIES_AT_O0] if optimization == "O0" and dependency_level else []
 
 
 class MissingCorpus(MachineFault):
@@ -1425,6 +1452,7 @@ def _prepare_aihc_store(
     timeout_seconds: float,
     *,
     compiler: Path,
+    dependency_level: bool = False,
     missing: Optional[List[str]] = None,
 ) -> Dict[str, str]:
     """Prepare runtimes, the core libraries and the core package, per build.
@@ -1491,6 +1519,7 @@ def _prepare_aihc_store(
                 "--target",
                 target,
                 f"-{optimization}",
+                *dependency_level_options(optimization, dependency_level),
                 *AIHC_RTS_OPTIONS,
             ]
             error = _run_setup_command(
@@ -1514,7 +1543,8 @@ def _prepare_aihc_store(
         if target in errors or not core_package:
             continue
         error = _install_aihc_core(
-            Path(core_package), compiler, worktree, store, target, garbage_collector, optimization, environment, timeout_seconds
+            Path(core_package), compiler, worktree, store, target, garbage_collector, optimization, environment, timeout_seconds,
+            dependency_level,
         )
         if error:
             # As above: the benchmarks then build the core libraries they use.
@@ -1534,6 +1564,7 @@ def _install_aihc_core(
     optimization: str,
     environment: Dict[str, str],
     timeout_seconds: float,
+    dependency_level: bool,
 ) -> Optional[str]:
     """Build the core package into ``store``, which installs the core libraries.
 
@@ -1556,6 +1587,7 @@ def _install_aihc_core(
         "--gc",
         garbage_collector,
         f"-{optimization}",
+        *dependency_level_options(optimization, dependency_level),
         "-o",
         str(scratch / "out"),
         "--store",

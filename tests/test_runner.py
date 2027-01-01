@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
+from aihc_bench import runner
 from aihc_bench.config import load_config
 from aihc_bench.git_history import GitError
 from aihc_bench.measurement import INVOCATION_METRIC_NAMES
@@ -895,7 +896,7 @@ class RunCommitFaultTests(unittest.TestCase):
     """What the machine gets wrong is never recorded; what the commit gets wrong is."""
 
     commit = {"sha": "c" * 40, "ordinal": 1, "committed_at": "2026-10-02T00:00:00Z", "subject": "s"}
-    config = {"measurement": {"compile_timeout_seconds": 30}, "setup_timeout_seconds": 30, "aihc_compiler_marker": "bin/aihc/aihc.cabal"}
+    config = {"measurement": {"compile_timeout_seconds": 30}, "setup_timeout_seconds": 30, "aihc_compiler_marker": "bin/aihc/aihc.cabal", "configurations": []}
 
     def run_commit(self, directory, **patches):
         database = Database(Path(directory) / "state.sqlite3")
@@ -947,6 +948,18 @@ class RunCommitFaultTests(unittest.TestCase):
             self.assertEqual(envelope["unavailable_reason"], "build_failed")
             (attempt,) = database.terminal_attempts("example-experiment", "test-platform")
             self.assertEqual(attempt["detail"], "type error in Main.hs")
+            database.close()
+
+    def test_the_store_and_the_cells_know_whether_the_compiler_has_a_dependency_level(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database, run = self.run_commit(
+                directory, build_compiler=replace(COMPILER, dependency_level=True), wasm_environment_for_commit={}, compile_parallelism=(1, 1),
+                _prepare_aihc_store={}, build_cells=MachineFault("the end of this test"),
+            )
+            with self.assertRaisesRegex(MachineFault, "the end of this test"):
+                run()
+            for step in (runner._prepare_aihc_store, runner.build_cells):
+                self.assertIs(step.call_args.kwargs["dependency_level"], True)
             database.close()
 
 

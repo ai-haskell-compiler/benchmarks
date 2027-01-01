@@ -74,7 +74,7 @@ class BuildCompilerTests(unittest.TestCase):
         self.assertEqual(build[build.index("--out-link") + 1], str(Path(directory) / "gcroots" / "aihc"))
         self.assertEqual(build[-1], f"{DRV}^out")
         self.assertEqual(len(fake.ran("nix", "store", "verify")), 1)
-        self.assertEqual(fake.commands[-1], [str(fake.program), "--help"])
+        self.assertEqual(fake.ran(str(fake.program))[0], [str(fake.program), "--help"])
         # Nothing runs the compiler through nix any more.
         self.assertEqual(fake.ran("nix", "run"), [])
 
@@ -95,6 +95,13 @@ class BuildCompilerTests(unittest.TestCase):
                 fake = FakeNix(Path(directory) / "s", {("nix", "build"): [(1, "", output)]})
                 with self.assertRaises(MachineFault):
                     self.build(fake, directory)
+
+    def test_the_compiler_says_whether_it_has_a_level_for_the_dependencies(self):
+        for usage, expected in (("[--dependency-optimization LEVEL]", True), ("[--store PATH]", False)):
+            with self.subTest(usage=usage), tempfile.TemporaryDirectory() as directory:
+                store = Path(directory) / "s"
+                fake = FakeNix(store, {(str(store / "bin" / "aihc"), "build", "--help"): [(0, f"Usage: aihc build {usage}", "")]})
+                self.assertEqual(self.build(fake, directory).dependency_level, expected)
 
     def test_a_compiler_killed_at_start_is_a_machine_fault(self):
         """worker-m1's compiler: macOS killed it for a bad code signature page."""

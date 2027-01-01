@@ -118,7 +118,10 @@ fgl queries under Wasm, whose floor is one query per family. Both
 compilers apply the level to the whole build: on the GHC side that takes a
 `package *` stanza in the generated project file, since cabal's command-line
 `-O` and `--ghc-options` reach local packages only and would leave the
-Hackage dependencies at `-O1`.
+Hackage dependencies at `-O1`. On the AIHC side it takes
+`--dependency-optimization=0` at `-O0`, where the default of `aihc` for the
+dependencies is `-O1`. The runner adds the option to each command of a
+compiler that has it. Older compilers give the level of `-O` to all packages.
 
 GHC ships `text`, `bytestring`, `containers` and the rest of its boot
 libraries already compiled, at the level its own release was built with, so an
@@ -780,6 +783,9 @@ are measured as well as the runs: every cell of a level that weighs the
 compile is compiled `--compile-rounds` times by each side, the sides taking
 turns and swapping who goes first each round, and each compile starts from
 its own copy of the prepared store, so each one builds the dependencies.
+At `-O0`, the dependencies are also at `-O0` (see "Running locally"). Most of the
+code of many benchmarks is in their dependencies, so a compile without them
+would measure little more than the start of the compiler and the link.
 Costs are instruction counts when the machine has counters for every sample
 and CPU time otherwise; CPU time is much noisier, and the report says which
 one it used. The estimate of an instruction count is the median of its

@@ -301,7 +301,7 @@ class CompileTests(unittest.TestCase):
             self.assertEqual((second["instructions"], len(commands)), (100, 4))
             self.assertEqual(commands[0][:3], ["compiler", "build", "--offline"])
 
-    def _score(self, root, database, log, instructions=True, fresh=False, label_b="bbbb", platform="test-platform"):
+    def _score(self, root, database, log, instructions=True, fresh=False, label_b="bbbb", platform="test-platform", dependency_level_b=False):
         """One whole score with fake compilers: B compiles 10% cheaper and runs 20% cheaper."""
         selected = select_score_configuration(CONFIG, benchmarks=["fib"], levels=["O0", "O2"])
         selected["platforms"] = {platform: CONFIG["platforms"]["test-platform"]}
@@ -310,7 +310,10 @@ class CompileTests(unittest.TestCase):
         def build_side_cells(side, config, platform_id, root_, log_, isolated):
             built.append(side.label)
             with patch.dict(os.environ, {"AIHC_BENCH_TOOLCHAINS": "/toolchains"}):
-                return build_cells(config, platform_id, {"sha": side.label * 10}, root / side.label, root_, {"fib": "compare"})
+                return build_cells(
+                    config, platform_id, {"sha": side.label * 10}, root / side.label, root_, {"fib": "compare"},
+                    dependency_level=dependency_level_b and side.label == label_b,
+                )
 
         def compile_all(cells, root_, timeout, run=None):
             (cell,) = cells
@@ -400,6 +403,14 @@ class CompileTests(unittest.TestCase):
             with self.assertRaisesRegex(CompareError, message):
                 self._score(root, database, [], label_b="bbbbb")
             database.close()
+
+    def test_the_level_of_the_dependencies_is_not_a_path(self):
+        """A side A from before the option does not have it, and a side B of today does."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "fib.hs").write_text("main = putStrLn \"ok\"\n")
+            report, _, _, _ = self._score(root, None, [], fresh=True, dependency_level_b=True)
+            self.assertEqual({level["level"]: level["verdict"] for level in report["score"]["levels"]}["O0"], "better")
 
     def test_a_side_a_without_instruction_counts_is_not_stored(self):
         with tempfile.TemporaryDirectory() as directory:
