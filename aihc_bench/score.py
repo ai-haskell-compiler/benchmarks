@@ -59,7 +59,7 @@ from .compare import CompareError, Side, applied_environment, build_side_cells, 
 from .git_history import create_worktree, remove_worktree
 from .measurement import _sample_record, run_status
 from .process import ProcessMeasurement, run_command_counted, run_measured_fixed
-from .runner import Cell, compile_cells
+from .runner import DEPENDENCIES_AT_O0, Cell, compile_cells
 from .schema import new_run_id, utc_now
 
 BOOTSTRAP_ITERATIONS = 1000
@@ -80,8 +80,9 @@ MINIMUM_EFFECT_STORED_MACOS = 0.02
 #: compile of a cell built the dependencies. Version 2 gave all cells of a
 #: side one store, and other programs ran between the runs of a cell, and a compile on
 #: macOS had random addresses. Version 3 did not read the files of a compile
-#: before it.
-MEASUREMENT_METHOD = 4
+#: before it. Version 4 gave the dependencies the default level of ``aihc``,
+#: which can be ``-O1`` at ``-O0``.
+MEASUREMENT_METHOD = 5
 
 
 @dataclass(frozen=True)
@@ -332,7 +333,11 @@ def without_build_cache(cell: Cell) -> Cell:
 
 
 def path_lengths(cell: Cell) -> Dict[str, List[int]]:
-    """The lengths of all paths that a compile and a run of the cell get."""
+    """The lengths of all paths that a compile and a run of the cell get.
+
+    ``DEPENDENCIES_AT_O0`` is not a path, and only one side can have it: an
+    older compiler does not take it.
+    """
 
     def lengths(values: Iterable[Any]) -> List[int]:
         return [len(str(value)) for value in values]
@@ -341,7 +346,7 @@ def path_lengths(cell: Cell) -> Dict[str, List[int]]:
         return lengths(values[name] for name in sorted(values))
 
     return {
-        "compile command": lengths(cell.compile_command or []),
+        "compile command": lengths(part for part in cell.compile_command or [] if part != DEPENDENCIES_AT_O0),
         "compile directory": lengths([cell.compile_cwd]),
         "compile environment": environment(cell.compile_environment),
         "run command": lengths(cell.run_command or []),

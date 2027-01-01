@@ -73,6 +73,18 @@ dependency (`snappy-hs`, `aihc-cpp`) measured that dependency at `-O1` in
 every profile. The stanza is part of a dependency's unit id, so each profile
 builds its own store entry.
 
+AIHC gives the level of `-O` to the dependencies, except at `-O0`: there, its
+default for them is `-O1` (ai-haskell-compiler/aihc#5230). The `O0` profile
+therefore passes `--dependency-optimization=0` to each command that installs
+into the store or compiles a benchmark (`dependency_level_options`). The level
+is a part of the key of a store entry, so a command without the option would
+fill the store with packages that no benchmark uses. Compilers from before
+ai-haskell-compiler/aihc#5212 refuse the option and have no second level, so
+the runner looks for the option in the output of `aihc build --help`. The
+option is not in the compile commands of `benchmark.json`, because the
+experiment ids hash them, and the option does not change what a program is
+compiled from: every commit has its dependencies at `-O0`.
+
 The generated project also sets `jobs` to the share of the cores that the
 runner gives the compile (`{threads}` in the compile template). It does not
 use cabal's `semaphore: True`, which lets GHC compile the modules of a package

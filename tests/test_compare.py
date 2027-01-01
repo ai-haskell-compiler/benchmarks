@@ -137,7 +137,7 @@ class CompareTests(unittest.TestCase):
             side = Side("old", "a" * 40, root / "wt-a", False)
             seen = {}
 
-            def fake_prepare(config, platform_id, worktree, root_, store, timeout_seconds, compiler):
+            def fake_prepare(config, platform_id, worktree, root_, store, timeout_seconds, compiler, **options):
                 seen.update(root=root_, store=store, timeout=timeout_seconds, compiler=compiler)
                 return {}
 
@@ -170,7 +170,7 @@ class CompareTests(unittest.TestCase):
             (store / "dependency").write_text("old")
             contents = []
 
-            def fake_prepare(config, platform_id, worktree, root_, store_, timeout_seconds, compiler):
+            def fake_prepare(config, platform_id, worktree, root_, store_, timeout_seconds, compiler, **options):
                 store_.mkdir(parents=True, exist_ok=True)
                 (store_ / "aihc-base").write_text("core")
                 return {}
@@ -212,6 +212,7 @@ class CompareTests(unittest.TestCase):
             with (
                 patch.dict(os.environ, {"AIHC_BENCH_TOOLCHAINS": "/toolchains"}),
                 patch("aihc_bench.compare.build_compiler", return_value=Compiler(wrapper, wrapper)),
+                patch("aihc_bench.compare.takes_dependency_level", return_value=True),
                 patch("aihc_bench.compare._prepare_aihc_store", return_value={}) as prepare,
             ):
                 cells = [build_side_cells(side, selected, "test-platform", root, lambda _: None, isolated=True)[0] for side in sides]
@@ -236,10 +237,36 @@ class CompareTests(unittest.TestCase):
             side = Side("old", "a" * 40, root / "checkout", True, compiler=executable)
             with (
                 patch.dict(os.environ, {"AIHC_BENCH_TOOLCHAINS": "/toolchains"}),
+                patch("aihc_bench.compare.takes_dependency_level", return_value=True),
                 patch("aihc_bench.runner.run_command", side_effect=run),
                 self.assertRaisesRegex(CompareError, "No space left on device"),
             ):
                 build_side_cells(side, selected, "test-platform", root, lambda _: None, isolated=True)
+
+    def test_the_dependencies_have_the_level_of_the_profile_at_O0(self):
+        """The default of aihc for the dependencies at -O0 is -O1. An older compiler refuses the option."""
+        option = "--dependency-optimization=0"
+        for profile, usage, expected in (("O0", "[--dependency-optimization LEVEL]", 1), ("O0", "[--store PATH]", 0), ("O2", "[--dependency-optimization LEVEL]", 0)):
+            with self.subTest(profile=profile, usage=usage), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                executable = root / "aihc"
+                executable.write_text(f"#!/bin/sh\necho 'Usage: aihc $1 {usage}'\n")
+                executable.chmod(0o755)
+                (root / "core").mkdir()
+                (root / "checkout" / "core-libs" / "aihc-base").mkdir(parents=True)
+                (root / "checkout" / "core-libs" / "aihc-base" / "aihc-base.cabal").touch()
+                selected = dict(select_configuration(CONFIG, benchmarks=["fib"], profile=profile), _core_dir=str(root / "core"))
+                side = Side("old", "a" * 40, root / "checkout", True, compiler=executable)
+                with (
+                    patch.dict(os.environ, {"AIHC_BENCH_TOOLCHAINS": "/toolchains"}),
+                    patch("aihc_bench.runner.run_command", return_value=subprocess.CompletedProcess([], 0, "", "")) as run,
+                ):
+                    (cell,) = build_side_cells(side, selected, "test-platform", root, lambda _: None)
+                commands = {command[1]: command for command in (call.args[0] for call in run.call_args_list)}
+                # The level is a part of the key of a store entry, so the
+                # commands that fill the store need the option too.
+                self.assertEqual([commands[name].count(option) for name in ("install", "build")], [expected] * 2)
+                self.assertEqual(cell.compile_command.count(option), expected)
 
     def test_prepare_side_gives_the_commit_wasm_sysroot_to_the_store_and_restores_it(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -249,7 +276,7 @@ class CompareTests(unittest.TestCase):
             side = Side("new", "a" * 40, root / "wt-a", False)
             seen = {}
 
-            def fake_prepare(config, platform_id, worktree, root_, store, timeout_seconds, compiler):
+            def fake_prepare(config, platform_id, worktree, root_, store, timeout_seconds, compiler, **options):
                 seen["sysroot"] = os.environ.get("AIHC_WASM_SYSROOT")
                 return {}
 
